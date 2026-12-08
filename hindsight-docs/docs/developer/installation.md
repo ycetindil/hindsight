@@ -3,7 +3,7 @@
 Hindsight can be deployed in several ways depending on your infrastructure and requirements.
 
 :::tip Don't want to manage infrastructure?
-**[Hindsight Cloud](https://ui.hindsight.vectorize.io)** is a fully managed service that handles all infrastructure, scaling, and maintenance — [sign up here](https://ui.hindsight.vectorize.io).
+**[Hindsight Cloud](https://ui.hindsight.ai)** is a fully managed service that handles all infrastructure, scaling, and maintenance — [sign up here](https://ui.hindsight.ai).
 :::
 
 ## Supported Platforms
@@ -99,7 +99,7 @@ docker run -it --pull always --name hindsight --restart unless-stopped --shm-siz
   -p 8888:8888 -p 9999:9999 \
   -e HINDSIGHT_API_LLM_API_KEY=$OPENAI_API_KEY \
   -v hindsight-data:/home/hindsight/.pg0 \
-  ghcr.io/vectorize-io/hindsight:latest
+  images.hindsight.ai/hindsight:latest
 ```
 
 - **API Server**: http://localhost:8888
@@ -135,10 +135,10 @@ Set `HINDSIGHT_API_WORKER_ID` to a stable value (e.g., `-e HINDSIGHT_API_WORKER_
 
 | Variant | Size (AMD64) | Size (ARM64) | When to use |
 |---------|--------------|--------------|-------------|
-| **Full** (`latest`) | ~9 GB | ~3.7 GB | Default. Embeddings and reranking run in the image; the LLM is always external, including for local inference. |
-| **Slim** (`slim`) | ~500 MB | ~500 MB | Use when you already rely on external services for embeddings and reranking (OpenAI, Cohere, TEI). Significantly smaller image, faster deploys. Requires [external providers](./configuration#embeddings). |
+| **Full** (`latest`) | ~4.5 GB (~2.2 GB download) | ~4.4 GB (~2.1 GB download) | Default. Embeddings and reranking run in the image, and the knowledge banks' EmbeddingGemma 2 model (~1.5 GB) is bundled so they work offline; the LLM is always external, including for local inference. |
+| **Slim** (`latest-slim`) | ~1.4 GB (~600 MB download) | ~1.4 GB (~570 MB download) | Use when you already rely on external services for embeddings and reranking (OpenAI, Cohere, TEI). Significantly smaller image, faster deploys. Requires [external providers](./configuration#embeddings). |
 
-The slim image corresponds to the [`hindsight-api-slim`](#bare-metal-pip) pip package. See [Configuration](./configuration#embeddings) for external provider options.
+Sizes are on disk once pulled; the download is the compressed size. The slim image corresponds to the [`hindsight-api-slim`](#bare-metal-pip) pip package. See [Configuration](./configuration#embeddings) for external provider options.
 
 Neither image bundles llama.cpp, so the built-in `llamacpp` provider is not available in Docker. To run inference locally, start llama.cpp (or Ollama, LM Studio, vLLM) alongside Hindsight and point `HINDSIGHT_API_LLM_BASE_URL` at it — see [`docker/docker-compose/local-llm/`](https://github.com/vectorize-io/hindsight/tree/main/docker/docker-compose/local-llm) for a working compose file.
 
@@ -152,7 +152,7 @@ docker compose -f docker/docker-compose/cuda/docker-compose.yaml up --build
 
 The recipe upgrades in-process PyTorch to CUDA 12.6 and configures GPU passthrough via the NVIDIA Container Toolkit. Build it on the machine that will run it — an emulated cross-architecture image cannot reach the GPU.
 
-The CUDA runtime is additive: the base image's CPU PyTorch wheel stays in the lower layers, so the result is **roughly 11 GB on disk** against the ~9 GB Full image. This is why no CUDA image is published — the cost is only worth paying when you actually have a GPU to use.
+The CUDA runtime is additive: the base image's CPU PyTorch wheel stays in the lower layers, so the CUDA libraries add **a few GB on disk** on top of the Full image. This is why no CUDA image is published — the cost is only worth paying when you actually have a GPU to use.
 
 See [`docker/docker-compose/cuda/README.md`](https://github.com/vectorize-io/hindsight/tree/main/docker/docker-compose/cuda) for prerequisites, manual build steps, and verification.
 
@@ -166,26 +166,28 @@ If you use a non-default local embedder or reranker, bake the models into a cust
 
 ```bash
 # Standalone (API + Control Plane)
-ghcr.io/vectorize-io/hindsight:latest        # Full, latest release
-ghcr.io/vectorize-io/hindsight:latest-slim          # Slim, latest release
-ghcr.io/vectorize-io/hindsight:0.4.9         # Full, specific version
-ghcr.io/vectorize-io/hindsight:0.4.9-slim    # Slim, specific version
+images.hindsight.ai/hindsight:latest        # Full, latest release
+images.hindsight.ai/hindsight:latest-slim          # Slim, latest release
+images.hindsight.ai/hindsight:0.4.9         # Full, specific version
+images.hindsight.ai/hindsight:0.4.9-slim    # Slim, specific version
 
 # API only
-ghcr.io/vectorize-io/hindsight-api:latest
-ghcr.io/vectorize-io/hindsight-api:latest-slim
+images.hindsight.ai/hindsight-api:latest
+images.hindsight.ai/hindsight-api:latest-slim
 
 # Control Plane only
-ghcr.io/vectorize-io/hindsight-control-plane:latest
+images.hindsight.ai/hindsight-control-plane:latest
 ```
+
+`images.hindsight.ai` serves the images published at `ghcr.io/vectorize-io/<name>`; both names pull the same image (same digest), so existing `ghcr.io/vectorize-io/...` references keep working.
 
 ### Verifying image signatures
 
 Images are signed with [Cosign](https://docs.sigstore.dev/cosign/signing/overview/) keyless OIDC. To verify any tag:
 
 ```bash
-cosign verify ghcr.io/vectorize-io/hindsight:<tag> \
-  --certificate-identity-regexp '^https://github\.com/vectorize-io/hindsight/\.github/workflows/(sign-images|release)\.yml@.*' \
+cosign verify images.hindsight.ai/hindsight:<tag> \
+  --certificate-identity-regexp '^https://github\.com/(vectorize-io|hindsightai)/hindsight/\.github/workflows/(sign-images|release)\.yml@.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
@@ -197,23 +199,23 @@ cosign verify ghcr.io/vectorize-io/hindsight:<tag> \
 
 ```bash
 # Install with built-in PostgreSQL
-helm install hindsight oci://ghcr.io/vectorize-io/charts/hindsight \
+helm install hindsight oci://images.hindsight.ai/charts/hindsight \
   --set api.llm.provider=groq \
   --set api.llm.apiKey=gsk_xxxxxxxxxxxx \
   --set postgresql.enabled=true
 
 # Or use external PostgreSQL
-helm install hindsight oci://ghcr.io/vectorize-io/charts/hindsight \
+helm install hindsight oci://images.hindsight.ai/charts/hindsight \
   --set api.llm.provider=groq \
   --set api.llm.apiKey=gsk_xxxxxxxxxxxx \
   --set postgresql.enabled=false \
   --set api.database.url=postgresql://user:pass@postgres.example.com:5432/hindsight
 
 # Install a specific version
-helm install hindsight oci://ghcr.io/vectorize-io/charts/hindsight --version 0.1.3
+helm install hindsight oci://images.hindsight.ai/charts/hindsight --version 0.1.3
 
 # Upgrade to latest
-helm upgrade hindsight oci://ghcr.io/vectorize-io/charts/hindsight
+helm upgrade hindsight oci://images.hindsight.ai/charts/hindsight
 ```
 
 **Requirements**:
@@ -225,7 +227,7 @@ helm upgrade hindsight oci://ghcr.io/vectorize-io/charts/hindsight
 For high-throughput deployments, enable dedicated worker pods to scale task processing independently:
 
 ```bash
-helm install hindsight oci://ghcr.io/vectorize-io/charts/hindsight \
+helm install hindsight oci://images.hindsight.ai/charts/hindsight \
   --set worker.enabled=true \
   --set worker.replicaCount=3
 ```

@@ -48,7 +48,7 @@
     "darkMode": "切换到深色模式",
     "lightMode": "切换到浅色模式",
     "bank": {
-      "select": "选择记忆库...",
+      "select": "选择库...",
       "allBanks": "所有记忆库",
       "search": "搜索记忆库...",
       "empty": "还没有记忆库。",
@@ -478,11 +478,14 @@
     "clientsTitle": "记忆库",
     "clientsDescription": "整个记忆库的设置：别名、时区，以及应用和代理可以访问的内容。",
     "mcpFailedToSave": "无法保存 MCP 设置",
+    "knowledgeSectionTitle": "知识库",
+    "knowledgeSectionDescription": "此库的 reflect 还会搜索的知识库，以及搜索方式。",
+    "knowledgeFailedToSave": "保存知识库设置失败",
     "auditEnabledLabel": "启用审计日志",
     "auditEnabledDescription": "记录该记忆库的 retain、recall 和 reflect 操作。仅对该记忆库覆盖服务器默认值。",
     "auditServerDefault": "服务器默认值（{state}）",
     "defaultTimezoneLabel": "默认时区",
-    "defaultTimezoneDescription": "没有 UTC 偏移的 retain 时间戳或内容中的时间按此时区解读。IANA 名称，如 Europe/Rome。",
+    "defaultTimezoneDescription": "没有 UTC 偏移的 retain 时间戳或内容中的时间按此时区解读，LLM 读取记忆时间时也使用此时区。IANA 名称，如 Europe/Rome。",
     "docStorageEnabledLabel": "存储文档原文",
     "docStorageEnabledDescription": "持久化原始文本（文档原文及分块）。关闭则仅保留派生的事实。仅覆盖当前记忆库的服务器默认值。",
     "docStorageServerDefault": "服务器默认值（{state}）",
@@ -491,6 +494,9 @@
     "securityPrivacyFailedToSave": "保存安全与隐私设置失败",
     "restrictToolsLabel": "限制工具",
     "restrictToolsDescription": "关闭时，所有工具均可用。开启时，此库只能调用所选工具。",
+    "mcpServerInstructionsLabel": "MCP 服务器指令",
+    "mcpServerInstructionsDescription": "当 AI 工具连接到此库的 MCP URL 时发送给它们，让它们知道如何使用此库：例如先读取哪个文档，或用哪些标签保存新事实。最多 4,000 个字符。",
+    "mcpServerInstructionsPlaceholder": "请先阅读文档“house-rules”。保存新事实时使用标签“inbox”。",
     "modelsTitle": "模型",
     "modelsDescription": "特定提供商的模型设置",
     "geminiFailedToSave": "无法保存 Gemini 设置",
@@ -659,6 +665,7 @@
     "promptBlock": {
       "instructions": "说明",
       "field": {
+        "default_timezone": "时区",
         "entities_allow_free_form": "自由形式实体",
         "entity_labels": "实体标签",
         "llm_output_language": "语言规则",
@@ -693,8 +700,17 @@
         "retain_optional_fact_dimensions": "允许模型将“何时”、“何地”、“何人”和“为何”留空，而不是写“N/A”。"
       }
     },
-    "linkedKnowledgeBanksLabel": "文档库",
-    "linkedKnowledgeBanksDescription": "在此库上反思时,也会搜索关联的文档库,文档优先于与之冲突的记忆。召回和心智模型不会读取这些文档。"
+    "linkedKnowledgeBanksLabel": "已关联的库",
+    "linkedKnowledgeBanksDescription": "在此库上反思时,也会搜索关联的文档库,文档优先于与之冲突的记忆。召回和心智模型不会读取这些文档。",
+    "kbSearchMediaTypesLabel": "reflect 读取的文档类型",
+    "kbSearchMediaTypesDescription": "reflect 搜索可以返回的关联文档类型。全部勾选表示不限制。",
+    "kbSearchApplyTagsLabel": "按 reflect 的标签筛选",
+    "kbSearchApplyTagsDescription": "带标签的 reflect 只读取这些标签允许的关联文档，规则与其记忆相同。关闭：标签只筛选记忆。",
+    "kbMediaType_document": "PDF 和 Office",
+    "kbMediaType_image": "图片",
+    "kbMediaType_audio": "音频",
+    "kbMediaType_video": "视频",
+    "kbMediaType_text": "文本"
   },
   "bankOperations": {
     "title": "后台操作",
@@ -762,7 +778,9 @@
       "type": "类型",
       "created": "创建时间",
       "updated": "更新时间",
-      "completed": "完成时间",
+      "started": "开始",
+      "ended": "结束",
+      "duration": "耗时",
       "progress": "进度",
       "lastHeartbeat": "最后心跳"
     },
@@ -779,7 +797,8 @@
     },
     "progressEstimateNote": "总数是整合开始时的估算值，运行期间若有新记忆加入可能会增加，属于正常现象。",
     "viewDocument": "查看文档",
-    "retryAllDone": "已重试 {done}/{total}"
+    "retryAllDone": "已重试 {done}/{total}",
+    "modelCalls": "模型调用"
   },
   "dataView": {
     "loadingMemories": "正在加载记忆...",
@@ -934,7 +953,6 @@
     "labelEventDate": "事件日期",
     "memoryCompositionTitle": "记忆组成",
     "retainTracesTitle": "保留追踪",
-    "retainTracesSummary": "{calls, plural, other {# 次调用}} · {tokens} 个 token",
     "loadingChunks": "正在加载分块...",
     "noChunksFound": "未找到该文档的分块",
     "clickChunksTabToLoad": "点击分块标签以加载分块",
@@ -1164,7 +1182,11 @@
     "nextRefreshPaused": "刷新失败后已暂停",
     "nextRefreshRetrying": "重试中，下次尝试{time}",
     "nextRefreshRunning": "正在刷新",
-    "hidePages": "隐藏页面"
+    "hidePages": "隐藏页面",
+    "nextRefreshQueued": "排队中，{time}开始",
+    "nextRefreshQueuedSoon": "排队中，即将开始",
+    "nextRefreshRetryingSoon": "即将重试",
+    "nextRefreshRetryingNow": "正在重试"
   },
   "cronPreview": {
     "invalid": "无效的 cron 表达式",
@@ -1479,6 +1501,10 @@
     "actionCreatePage": "创建页面",
     "actionUpdatePageNode": "更新页面节点",
     "actionDeletePageNode": "删除页面节点",
+    "actionCreateKnowledgeBank": "创建知识库",
+    "actionDeleteKnowledgeBank": "删除知识库",
+    "actionIngestKnowledgeText": "导入知识文本",
+    "actionDeleteKnowledgeDocument": "删除知识文档",
     "actionFileRetain": "上传文件",
     "actionUpdateMemory": "更新记忆",
     "actionUpdateDocument": "更新文档",
@@ -1546,6 +1572,8 @@
   "llmRequestsView": {
     "metricCalls": "调用",
     "metricTokens": "Token",
+    "metricTime": "时间",
+    "metricFailures": "失败",
     "tokensInput": "输入",
     "tokensOutput": "输出",
     "tokensThoughts": "推理",
@@ -1616,6 +1644,9 @@
     "memoriesSource": "来源记忆 ({count}):",
     "summaryCalls": "次调用",
     "summaryTokens": "个令牌",
+    "summaryTime": "调用耗时",
+    "summaryFailures": "失败的调用",
+    "timeNote": "每次调用耗时之和。调用并行执行，因此可能超过实际经过的时间。",
     "periodLabel": "时间段",
     "showLabel": "显示",
     "linesLabel": "曲线",
@@ -1623,7 +1654,9 @@
     "splitModel": "按模型",
     "splitOperation": "按操作",
     "splitTokenType": "按令牌类型",
-    "runningTotal": "累计"
+    "runningTotal": "累计",
+    "runSummary": "{calls, plural, other {# 次调用}} · {tokens} 个 token · {duration}",
+    "backgroundOperation": "后台操作"
   },
   "observationHistory": {
     "unchanged": "未更改",
@@ -2219,7 +2252,8 @@
       },
       "stats": {
         "fetch": "获取统计数据失败",
-        "memoriesTimeseries": "获取记忆时间序列失败"
+        "memoriesTimeseries": "获取记忆时间序列失败",
+        "summary": "获取统计摘要失败"
       },
       "version": {
         "fetch": "获取版本失败"
@@ -2353,6 +2387,7 @@
     "fallbackDocUnreadable": "无法读取已存储的文档",
     "fallbackOpsFailed": "增量操作调用失败",
     "fallbackOpsAllSkipped": "所有增量操作均被拒绝",
+    "fallbackGroundingGone": "页面引用的所有事实均已不存在",
     "outcomeWritten": "写入新内容",
     "outcomePreserved": "没有新事实，保留内容",
     "outcomeFailed": "结果为空，刷新失败",
@@ -2378,7 +2413,11 @@
     "paused": "已暂停",
     "pausedTitle": "上次刷新失败，该模型不再自动刷新——手动刷新可恢复",
     "retrying": "重试中",
-    "retryingTitle": "上次尝试失败，已排队下一次尝试——只有这次也失败才会停止自动刷新"
+    "retryingTitle": "上次尝试失败，已排队下一次尝试——只有这次也失败才会停止自动刷新",
+    "queued": "排队中",
+    "queuedTitle": "刷新已排队，将在“下次刷新”所示时间运行——没有任何失败",
+    "refreshing": "刷新中",
+    "refreshingTitle": "正在运行刷新"
   },
   "documentHistory": {
     "explainer": "每次变更对此文档的事实和观察做了什么。观察会被重建而非保留版本：变更删除的观察，这里的 ID 是唯一痕迹。历史由银行的操作重建，因此同步保留和关闭自动整合时的变更不会列出。展开一行查看 ID；将鼠标悬停在 ID 上可在其他行中找到它。",
@@ -2524,6 +2563,7 @@
       "size": "大小",
       "contentType": "内容类型",
       "filename": "文件名",
+      "documentId": "文档 ID",
       "created": "创建时间",
       "updated": "更新时间",
       "failedTitle": "无法导入此文档",
@@ -2561,8 +2601,9 @@
       "options": "选项",
       "tags": "标签",
       "tagsMatch": "标签匹配",
-      "tagsAny": "任一",
-      "tagsAll": "全部",
+      "tagGroups": "标签组 (JSON)",
+      "tagGroupsHelp": "布尔标签筛选，全部以 AND 组合，与记忆 recall 相同。叶节点可以设置 \"resolve\": \"fuzzy\"。",
+      "tagGroupsInvalid": "标签组必须是有效的 JSON。",
       "noResults": "没有与此搜索匹配的段落。",
       "idle": "用文本、图片、视频片段或它们的任意组合搜索此库。",
       "openPassage": "在文档中打开",
@@ -2580,7 +2621,6 @@
       "missing": "已不存在"
     },
     "selector": {
-      "select": "选择文档库...",
       "search": "搜索文档库...",
       "empty": "还没有文档库。",
       "noSearchResults": "没有与搜索匹配的文档库。",
@@ -2629,7 +2669,7 @@
       "tagsHelp": "用逗号分隔。搜索可按标签筛选。",
       "filenameLabel": "文件名",
       "filenamePlaceholder": "默认:文档 ID.md",
-      "uploadHint": "PDF 页面和图片按图像嵌入,音频和视频按短片段嵌入。服务器无法接收的文件会在这里显示原因。",
+      "uploadHint": "支持 PDF、图片、音频、视频、文本和 Markdown、Word、PowerPoint、Excel、HTML 和 EPUB。PDF 页面和图片按图像嵌入,音频和视频按短片段嵌入。服务器无法接收的文件会在这里显示原因。",
       "allTagsLabel": "所有文件的标签",
       "applyToAll": "全部应用",
       "editFile": "编辑此文件的标签和 ID",
@@ -2710,7 +2750,7 @@
         },
         "media_overlap_seconds": {
           "label": "重叠（秒）",
-          "description": "每个段落与下一段共享的秒数，避免在切分处丢失内容；必须短于两种时长。"
+          "description": "每个段落与下一段共享的秒数，避免在切分处丢失内容；最多为两种时长的一半。"
         },
         "max_media_seconds": {
           "label": "最长文件（秒）",
@@ -2726,6 +2766,8 @@
       "arm_extra_vectors_help": "PDF 页的条带、文本和文本单元，以同样方式搜索。",
       "arm_keyword": "关键词",
       "arm_keyword_help": "查询中较稀有词的全文匹配（所有文档和语言）。",
+      "arm_document": "整篇文档",
+      "arm_document_help": "上方搜索排名最高的 3 篇文档的每个文本段落，措辞与查询不同的部分也会被评分。",
       "armScore": "本次搜索中的分数",
       "meaningTitle": "语义分数",
       "meaningHelp": "{count} 个候选逐一用全部向量评分，再与所在文档最佳段落取平均。",
@@ -2739,7 +2781,6 @@
       "rankingHelp": "语义与关键词缩放到 0-1 后混合，关键词占 {weight}%。使用的词及其稀有度：",
       "noKeywords": "此查询无关键词搜索。",
       "idfHelp": "该词在此库中的稀有程度（IDF）：越稀有越重要。",
-      "referencePage": "参考文献列表，已降权",
       "depthTitle": "深度截断（预算 {budget}）",
       "depthHelp": "为 token 预算保留 {total} 个中的前 {depth} 个。",
       "budgetTitle": "填充 max_tokens",
@@ -2786,6 +2827,79 @@
     "observations": "观察",
     "filesMode": "文件",
     "constellationMode": "星图",
-    "sourcesLegend": "来源"
+    "sourcesLegend": "来源",
+    "refresh": "刷新"
+  },
+  "wrapped": {
+    "brand": "Hindsight Wrapped",
+    "bannerTitle": "用记忆回顾你的 {period}",
+    "dialogLabel": "Hindsight Wrapped",
+    "close": "关闭",
+    "previous": "上一页",
+    "next": "下一页",
+    "loading": "正在回放 {period}…",
+    "error": "无法加载这个时间段。",
+    "emptyTitle": "{period} 没有记忆",
+    "emptyBody": "等你的记忆库有了记忆再来看看。",
+    "introKicker": "Hindsight Wrapped",
+    "introBody": "这是你的记忆库记住的内容。",
+    "memoriesLead": "你的记忆库创建了",
+    "memoriesTitle": "条记忆",
+    "memoriesBody": "来自 {documents} 份文档的 {facts} 条事实和 {observations} 条观察。",
+    "memoriesBodyNoDocuments": "{facts} 条事实和 {observations} 条观察。",
+    "rhythmTitle": "你的节奏",
+    "activeDays": "活跃天数",
+    "longestStreak": "天连续",
+    "busiestDay": "最忙的一天：{day}，共 {count, number} 条记忆。",
+    "namesTitle": "你常想到的名字",
+    "personaLead": "记忆涌来的时候，你是",
+    "persona": {
+      "nightOwl": {
+        "title": "夜猫子",
+        "body": "大多数记忆出现在 {hour}:00 左右。好点子总在夜里来。"
+      },
+      "earlyBird": {
+        "title": "早起鸟",
+        "body": "大多数记忆出现在 {hour}:00 左右，在世界醒来之前。"
+      },
+      "nineToFive": {
+        "title": "上午专注型",
+        "body": "大多数记忆出现在 {hour}:00 左右。午饭前专心工作。"
+      },
+      "afternoon": {
+        "title": "午后建造者",
+        "body": "大多数记忆出现在 {hour}:00 左右。午饭后进入状态。"
+      },
+      "evening": {
+        "title": "傍晚思考者",
+        "body": "大多数记忆出现在 {hour}:00 左右，在一天放慢的时候。"
+      }
+    },
+    "agentLead": "你最常用的编程助手",
+    "agentBody": "一起创建了 {count} 条记忆。",
+    "beliefLead": "你的记忆最确信的事",
+    "beliefBody": "有 {count} 条事实支持。",
+    "firstLead": "一切的开始",
+    "documents": "文档",
+    "agentShort": "最常用助手",
+    "shareTitle": "你的卡片，可以发布了",
+    "download": "下载",
+    "postOnX": "发布到 X",
+    "postOnLinkedIn": "发布到 LinkedIn",
+    "shareMore": "更多…",
+    "postHintCopied": "卡片已复制。在帖子里按 {keys} 添加。",
+    "postHintCopiedTouch": "卡片已复制。在帖子里长按，然后选择粘贴。",
+    "postHintDownloaded": "卡片已下载，附到你的帖子里。",
+    "postHintBlocked": "浏览器拦截了新标签页。请允许此页面的弹出窗口后重试。",
+    "postText": "我在 Hindsight 的 {year} 年：{count, number} 条记忆",
+    "pill": "Wrapped {year}",
+    "cardTagline": "我的记忆年度回顾",
+    "observations": "观察",
+    "peakAt": "高峰 {hour}:00",
+    "busiestOn": "条记忆（{date}）",
+    "introBanks": "来自 {count} 个记忆库",
+    "banksLead": "你的记忆存放在",
+    "banksTitle": "个记忆库",
+    "memoriesCount": "{count} 条记忆"
   }
 }

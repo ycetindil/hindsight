@@ -51,15 +51,15 @@ const sidebars: SidebarsConfig = {
         },
         {
           type: 'doc',
-          id: 'developer/observation-tree',
-          label: 'Observation Tree',
-          customProps: { icon: 'lu-folder-tree' },
-        },
-        {
-          type: 'doc',
           id: 'developer/decision-models',
           label: 'Decision Models',
           customProps: { icon: 'lu-network' },
+        },
+        {
+          type: 'doc',
+          id: 'developer/knowledge-banks',
+          label: 'Knowledge Banks',
+          customProps: { icon: 'lu-book-text' },
         },
         {
           type: 'doc',
@@ -163,6 +163,12 @@ const sidebars: SidebarsConfig = {
           id: 'developer/api/bank-templates',
           label: 'Bank Templates',
           customProps: { icon: 'lu-file-json' },
+        },
+        {
+          type: 'doc',
+          id: 'developer/api/knowledge-banks',
+          label: 'Knowledge Banks',
+          customProps: { icon: 'lu-book-text' },
         },
         {
           type: 'link',
@@ -400,25 +406,25 @@ const sidebars: SidebarsConfig = {
         },
         {
           type: 'link',
-          href: 'https://vectorize.io/slack',
+          href: 'https://hindsight.ai/slack',
           label: 'Community',
           customProps: { icon: 'si-slack', iconAfter: 'lu-arrow-up-right' },
         },
         {
           type: 'link',
-          href: 'https://github.com/vectorize-io/hindsight',
+          href: 'https://github.com/hindsightai/hindsight',
           label: 'GitHub',
           customProps: { icon: 'si-github', iconAfter: 'lu-arrow-up-right' },
         },
         {
           type: 'link',
-          href: 'https://benchmarks.hindsight.vectorize.io/',
+          href: 'https://benchmarks.hindsight.ai/',
           label: 'Benchmarks',
           customProps: { icon: 'lu-chart-bar', iconAfter: 'lu-arrow-up-right' },
         },
         {
           type: 'link',
-          href: 'https://benchmarks.hindsight.vectorize.io/',
+          href: 'https://benchmarks.hindsight.ai/',
           label: 'Which Model Should I Use?',
           customProps: { icon: 'lu-cpu', iconAfter: 'lu-arrow-up-right' },
         },

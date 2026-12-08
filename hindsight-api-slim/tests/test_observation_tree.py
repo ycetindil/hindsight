@@ -5,12 +5,19 @@ import json
 import posixpath
 import random
 import re
+import threading
+import time
 from datetime import datetime, timezone
+
+import pytest
 
 from hindsight_api.api.http import ObservationTreeFolder, _observation_tree_json
 from hindsight_api.engine.observation_tree import (
     LEAF_MAX,
+    LEAF_MIN,
     OKF_VERSION,
+    SMALL_TOPIC_MIN,
+    BuildStopped,
     TreeObservation,
     build_observation_tree,
     iter_files,
@@ -190,6 +197,62 @@ def test_a_month_too_big_for_one_file_is_split_by_week():
     assert names == ["misc-2026-w45.md", "misc-2026-w46.md"]
 
 
+def _leftovers(n: int) -> list[TreeObservation]:
+    """``n`` one-off facts, each about its own thing, over two months."""
+    return [
+        TreeObservation(
+            id=f"stray-{i}",
+            text=f"stray {i}",
+            proof_count=1,
+            entities=[f"oneoff-{i}"],
+            mentioned_at=datetime(2026, 9 + i % 2, 1 + i % 28, tzinfo=timezone.utc),
+        )
+        for i in range(n)
+    ]
+
+
+def test_a_small_subject_among_the_leftovers_gets_its_own_file():
+    """Too small to stand beside the big topics, a subject is still the only named thing among
+    the leftovers: it gets a file, not a line in a misc file cut by date."""
+    small = [
+        TreeObservation(
+            id=f"retry-{i}",
+            text=f"retry fact {i}",
+            proof_count=1,
+            entities=["retryx", "MAX_ATTEMPTS"],
+            mentioned_at=datetime(2026, 9, 3, tzinfo=timezone.utc),
+        )
+        for i in range(SMALL_TOPIC_MIN)
+    ]
+    assert SMALL_TOPIC_MIN < LEAF_MIN
+    tree = build_observation_tree(_bank() + _leftovers(LEAF_MAX) + small)
+    where = {o.id: f.path for f in iter_files(tree) if f.kind == "topic" for o in f.observations}
+    assert len({where[o.id] for o in small}) == 1
+    assert {where[o.id] for o in small} <= {"retryx.md", "max-attempts.md"}
+    root = next(f for f in iter_files(tree) if f.path == "index.md")
+    assert "retryx" in root.content
+
+
+def test_each_misc_file_is_titled_after_its_own_rows():
+    """Calendar files of one misc used to share the folder's misc title, so an index listed every
+    month under one name; each is now titled after what sets it apart."""
+    themed = [
+        TreeObservation(
+            id=f"{tag}-{i}",
+            text=f"{tag} {i}",
+            proof_count=1,
+            entities=[tag, f"oneoff-{tag}-{i}"],
+            mentioned_at=datetime(2026, month, 1 + i % 28, tzinfo=timezone.utc),
+        )
+        for tag, month in (("alpha", 9), ("beta", 10))
+        for i in range(SMALL_TOPIC_MIN - 1)
+    ]
+    tree = build_observation_tree(_bank() + _leftovers(LEAF_MAX) + themed)
+    about = {f.path: f.about for f in iter_files(tree) if f.path.startswith("misc-")}
+    assert "alpha" in about["misc-2026-09.md"] and "alpha" not in about["misc-2026-10.md"]
+    assert "beta" in about["misc-2026-10.md"]
+
+
 def _frontmatter(content: str) -> dict[str, str] | None:
     """The frontmatter's top-level ``key: value`` lines, or None when there is none."""
     if not content.startswith("---\n"):
@@ -304,3 +367,44 @@ def test_the_response_body_matches_the_tree():
     tree = build_observation_tree(_bank())
     expected = ObservationTreeFolder.model_validate(dataclasses.asdict(tree)).model_dump(mode="json")
     assert json.loads(_observation_tree_json(tree)) == expected
+
+
+def test_a_large_bank_with_many_small_subjects_builds_in_seconds():
+    """#7029: the build was quadratic in places (seed overlap, naming, a feature slice per
+    child, a dense entity-sized centroid per node): 10k observations took ~4 minutes and a
+    237k-observation bank never finished. It is ~1s at this size now; the bound only catches
+    a return to quadratic."""
+    rnd = random.Random(7)
+    n = 20_000
+    subjects = [[f"s{t}-e{j}" for j in range(rnd.randint(3, 25))] for t in range(n // 60)]
+    shared = [f"shared-{j}" for j in range(n // 20)]
+    obs = []
+    for i in range(n):
+        ents = rnd.sample(subject := rnd.choice(subjects), min(len(subject), rnd.randint(1, 4)))
+        if rnd.random() < 0.4:
+            ents.append(rnd.choice(shared))
+        obs.append(
+            TreeObservation(
+                id=f"{i:06d}",
+                text=f"fact {i}",
+                proof_count=1,
+                entities=ents,
+                mentioned_at=datetime(2026, 1 + i % 12, 1 + i % 28, tzinfo=timezone.utc),
+            )
+        )
+
+    started = time.perf_counter()
+    tree = build_observation_tree(obs)
+    elapsed = time.perf_counter() - started
+
+    assert sum(len(f.observations) for f in iter_files(tree) if f.kind == "topic") == n
+    assert elapsed < 30, f"{elapsed:.1f}s"
+
+
+def test_a_stopped_build_raises_instead_of_finishing():
+    """The build runs in a worker thread, which cancelling its task cannot interrupt: the stop
+    event is how an abandoned request ends it (#7029)."""
+    stop = threading.Event()
+    stop.set()
+    with pytest.raises(BuildStopped):
+        build_observation_tree(_bank(), stop=stop)

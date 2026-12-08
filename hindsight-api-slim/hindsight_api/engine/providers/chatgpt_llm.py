@@ -88,6 +88,7 @@ _TRANSIENT_STREAM_CODES = frozenset(
         "subscription_sharing_usage_unavailable",
         "subscription_sharing_user_unavailable",
         "server_error",
+        "server_is_overloaded",
         "rate_limit_exceeded",
     }
 )
@@ -262,8 +263,9 @@ class ChatGPTLLM(OpenAIResponsesLLM):
                 elif kind == "response.incomplete":
                     response = event.response
                     reason = getattr(response.incomplete_details, "reason", None)
-                    if reason == "max_output_tokens":
-                        return response  # the parent maps this to OutputTooLongError
+                    if reason in ("max_output_tokens", "content_filter"):
+                        # The parent maps these to OutputTooLongError / ProviderContentPolicyError.
+                        return response
                     raise ChatGPTRequestError(f"ChatGPT plan response incomplete ({label}): {reason}")
                 elif kind in ("response.failed", "error"):
                     error = event.response.error if kind == "response.failed" else event

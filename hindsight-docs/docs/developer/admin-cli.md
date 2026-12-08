@@ -494,6 +494,8 @@ hindsight-admin export-bank --bank my-bank --output my-bank.zip --include-histor
 
 Read-only — safe to run against a live instance.
 
+If the bank does not exist in the target schema, the command prints the schema and database it looked in, writes no archive, and exits with code 1. That makes `export-bank && <migration step>` safe: a mistyped bank id or the wrong database stops the migration instead of leaving an empty backup.
+
 ---
 
 ### import-bank
@@ -529,7 +531,7 @@ Import restores a **whole bank** (config, facts, mental models, …) — it is *
 
 ### cloud
 
-Sign in to Hindsight Cloud and save an API key for the `hindsight` [decision model](./decision-models) provider ([Hindsight Inference](https://inference.hindsight.vectorize.io), `hs-decide-1-flash`). The login opens your browser; you sign in (or sign up), pick an organization and approve. Hindsight Cloud creates a key and the CLI saves it to `~/.hindsight/cloud/credentials.json`, readable only by you. Unlike the other commands, it does not touch the database.
+Sign in to Hindsight Cloud and save an API key for the `hindsight` [decision model](./decision-models) provider ([Hindsight Inference](https://inference.hindsight.ai), `hs-decide-1-flash`). The login opens your browser; you sign in (or sign up), pick an organization and approve. Hindsight Cloud creates a key and the CLI saves it to `~/.hindsight/cloud/credentials.json`, readable only by you. Unlike the other commands, it does not touch the database.
 
 ```bash
 hindsight-admin cloud login [OPTIONS]

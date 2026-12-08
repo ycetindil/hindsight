@@ -90,10 +90,13 @@ describe("full bank config surface mapping", () => {
       storeDocumentText: false,
       defaultTimezone: "Asia/Shanghai",
       mcpEnabledTools: ["recall", "reflect"],
+      mcpServerInstructions: "Read the house-rules document first.",
       llmGeminiSafetySettings: [{ category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" }],
       memoryDefense: { redact_secrets: true },
       auditLogEnabled: true,
       knowledgeBanks: ["product-docs"],
+      reflectKbSearchMediaTypes: ["document", "text"],
+      reflectKbSearchApplyTags: false,
     });
 
     const body = mockedUpdateConfig.mock.calls[0][0].body as any;
@@ -121,12 +124,15 @@ describe("full bank config surface mapping", () => {
       store_document_text: false,
       default_timezone: "Asia/Shanghai",
       mcp_enabled_tools: ["recall", "reflect"],
+      mcp_server_instructions: "Read the house-rules document first.",
       llm_gemini_safety_settings: [
         { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
       ],
       memory_defense: { redact_secrets: true },
       audit_log_enabled: true,
       knowledge_banks: ["product-docs"],
+      reflect_kb_search_media_types: ["document", "text"],
+      reflect_kb_search_apply_tags: false,
     });
   });
 

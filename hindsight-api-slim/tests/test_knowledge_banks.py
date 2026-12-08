@@ -7,32 +7,42 @@ hindsight-dev/benchmarks/knowledge_banks_mm.
 """
 
 import asyncio
+import base64
 import io
 import json
 import math
-import shutil
-import subprocess
+import sys
 import uuid
+from collections.abc import AsyncIterator
 from dataclasses import replace
 
 import pytest
 from PIL import Image
 
+from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
 from hindsight_api.engine.token_encoding import count_tokens
 from hindsight_api.knowledge import media
 from hindsight_api.knowledge.embedders import EmbedInput, KnowledgeEmbedder
-from hindsight_api.knowledge.service import _EMBED_ROUND, _Work, get_knowledge_service, run_ingest_task
+from hindsight_api.knowledge.service import (
+    _EMBED_ROUND,
+    JUDGE_CONTEXT_TOKENS,
+    _Work,
+    get_knowledge_service,
+    run_ingest_task,
+)
 from hindsight_api.knowledge.store import StatusUpdate
 
 KB = "/v1/default/knowledge-banks"
 _AXES = ("red", "blue", "key", "password", "invoice", "audio", "video", "green")
-needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
 
 
 class FakeEmbedder(KnowledgeEmbedder):
     provider = "fake"
     model = "fake"
-    dimension = len(_AXES)
+    # The default knowledge embedder's size, zero-padded past the axes. The vector column is pinned once per
+    # schema and every xdist worker shares one: a smaller fake re-pinned it under a worker that still cached
+    # the old size, and that worker's next insert failed "expected 768 dimensions, not 8" (#6987).
+    dimension = 768
     modalities = frozenset({"text", "image", "audio", "video"})
 
     def __init__(self, modalities: frozenset[str] | None = None) -> None:
@@ -43,7 +53,7 @@ class FakeEmbedder(KnowledgeEmbedder):
     @staticmethod
     def _text(text: str) -> list[float]:
         words = text.lower()
-        return [float(words.count(axis)) for axis in _AXES]
+        return [float(words.count(axis)) for axis in _AXES] + [0.0] * (FakeEmbedder.dimension - len(_AXES))
 
     @staticmethod
     def _norm(v: list[float]) -> list[float]:
@@ -55,10 +65,10 @@ class FakeEmbedder(KnowledgeEmbedder):
             return self._norm(self._text(item.text or ""))
         if item.modality == "image":
             r, g, b = Image.open(io.BytesIO(item.data or b"")).convert("RGB").resize((1, 1)).getpixel((0, 0))
-            v = [0.0] * len(_AXES)
+            v = [0.0] * FakeEmbedder.dimension
             v[0], v[1], v[7] = r / 255, b / 255, g / 255
             return self._norm(v)
-        v = [0.0] * len(_AXES)
+        v = [0.0] * FakeEmbedder.dimension
         v[_AXES.index(item.modality)] = 1.0
         return v
 
@@ -115,16 +125,28 @@ def _text_pdf(text: str) -> bytes:
 
 
 def _tone(seconds: int, *, video: bool) -> bytes:
-    with __import__("tempfile").TemporaryDirectory() as tmp:
-        out = f"{tmp}/clip.{'mp4' if video else 'm4a'}"
-        args = ["ffmpeg", "-loglevel", "error", "-y"]
-        if video:
-            args += ["-f", "lavfi", "-i", f"testsrc=duration={seconds}:size=160x120:rate=5"]
-        args += ["-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}"]
-        if video:
-            args += ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
-        subprocess.run([*args, "-c:a", "aac", "-shortest", out], check=True)
-        return open(out, "rb").read()
+    """A 440 Hz tone (and a moving test picture), made with PyAV so no ffmpeg program is needed."""
+    import av
+    import numpy as np
+
+    out = io.BytesIO()
+    with av.open(out, "w", format="mp4") as dst:
+        a = dst.add_stream("aac", rate=16000, layout="mono")
+        v = dst.add_stream("libx264", rate=5) if video else None
+        if v is not None:
+            v.width, v.height, v.pix_fmt = 160, 120, "yuv420p"
+            for i in range(seconds * 5):
+                picture = np.full((120, 160, 3), (i * 7) % 255, np.uint8)
+                dst.mux(v.encode(av.VideoFrame.from_ndarray(picture, format="rgb24")))
+            dst.mux(v.encode(None))
+        step = 1024  # AAC frame size
+        samples = np.sin(2 * np.pi * 440 * np.arange(seconds * 16000) / 16000).astype(np.float32)
+        for start in range(0, samples.size, step):
+            frame = av.AudioFrame.from_ndarray(samples[None, start : start + step], format="fltp", layout="mono")
+            frame.sample_rate, frame.pts = 16000, start
+            dst.mux(a.encode(frame))
+        dst.mux(a.encode(None))
+    return out.getvalue()
 
 
 # --- chunking (no database) ---------------------------------------------------------------------
@@ -185,6 +207,22 @@ def test_image_is_kept_as_is_or_converted_when_an_api_would_not_take_it():
         media.split_image(b"not an image")
 
 
+def test_a_video_with_an_odd_height_is_cut_into_windows():
+    import av
+    import numpy as np
+
+    out = io.BytesIO()
+    with av.open(out, "w", format="mp4") as dst:  # mpeg4: libx264 itself cannot make an odd-sized source
+        v = dst.add_stream("mpeg4", rate=5)
+        v.width, v.height, v.pix_fmt = 160, 121, "yuv420p"
+        for i in range(40):
+            picture = np.full((121, 160, 3), (i * 7) % 255, np.uint8)
+            dst.mux(v.encode(av.VideoFrame.from_ndarray(picture, format="rgb24")))
+        dst.mux(v.encode(None))
+    windows = list(media.split_media(out.getvalue(), "video", window_seconds=3, overlap_seconds=0, max_seconds=60))
+    assert len(windows) > 1 and all(w.mime == "video/mp4" and w.data for w in windows)
+
+
 def test_text_is_split_into_token_sized_passages():
     text = "\n\n".join(f"Paragraph {i}. " + "word " * 80 for i in range(10))
     drafts = media.split_text(text, tokens=128)
@@ -210,13 +248,11 @@ def test_passages_follow_structure_and_keep_exact_order():
     assert any(c.startswith("5. TERMINATION") for c in chunks)
 
 
-@needs_ffmpeg
 def test_audio_and_video_are_cut_into_timed_windows():
     audio = list(
         media.split_media(
             _tone(70, video=False),
             "audio",
-            filename="a.m4a",
             window_seconds=30,
             overlap_seconds=5,
             max_seconds=3600,
@@ -225,15 +261,127 @@ def test_audio_and_video_are_cut_into_timed_windows():
     assert [(d.start_ms, d.modality) for d in audio] == [(0, "audio"), (25000, "audio"), (50000, "audio")]
     assert audio[-1].end_ms == pytest.approx(70000, abs=200)
     video = list(
-        media.split_media(
-            _tone(8, video=True), "video", filename="v.mp4", window_seconds=30, overlap_seconds=5, max_seconds=3600
-        )
+        media.split_media(_tone(8, video=True), "video", window_seconds=30, overlap_seconds=5, max_seconds=3600)
     )
     assert len(video) == 1 and video[0].mime == "video/mp4"
     assert media.decode_video_frames(video[0].data or b"").shape[1:] == (448, 448, 3)
     assert media.decode_audio_pcm(video[0].data or b"").size > 16000 * 7
     with pytest.raises(media.MediaError, match="limit is 5s"):
-        list(media.split_media(_tone(8, video=False), "audio", filename="a.m4a", window_seconds=30, overlap_seconds=5, max_seconds=5))  # fmt: skip
+        list(media.split_media(_tone(8, video=False), "audio", window_seconds=30, overlap_seconds=5, max_seconds=5))  # fmt: skip
+
+
+def test_overlap_is_at_most_half_a_window_so_a_moment_is_cut_at_most_twice():
+    # Asked for a 1 s step (overlap 3 of 4), the cut steps by 2: 3 windows over 8 s, not 5.
+    drafts = list(
+        media.split_media(_tone(8, video=False), "audio", window_seconds=4, overlap_seconds=3, max_seconds=60)
+    )
+    assert [d.start_ms for d in drafts] == [0, 2000, 4000]
+    # The amplification this stops: a 1800 s window stepping by 1 s over two hours cut 2,700 hours of video.
+    info = media.MediaInfo(duration=7200, has_video=True, has_audio=True, width=1920, height=1080, fps=30)
+    assert media.video_work(info, media.windows(7200, 1800, 1799)) > 1000 * 7200
+    assert media.video_work(info, media.windows(7200, 1800, 900)) <= 2 * 7200
+
+
+def test_video_work_follows_frames_and_pixels_as_measured():
+    def work(width, height, fps, *, seekable=True):
+        info = media.MediaInfo(3600, True, True, width=width, height=height, fps=fps, seekable=seekable)
+        return media.video_work(info, media.windows(3600, 30, 0))
+
+    assert work(1920, 1080, 30) == pytest.approx(3600)  # the unit: a second of 1080p 30 fps
+    # Measured: 4K60 took 40 CPU-seconds a minute, 1080p30 13.
+    assert work(3840, 2160, 60) / work(1920, 1080, 30) == pytest.approx(40 / 13, rel=0.05)
+    # Without a seek index, every window decodes from the start: the work grows with the square of the length.
+    assert work(1920, 1080, 30, seekable=False) > 50 * work(1920, 1080, 30)
+
+
+def test_a_video_over_its_work_limit_is_refused_before_it_is_decoded(monkeypatch):
+    video = _tone(8, video=True)  # 160x120 at 5 fps: about 1.1 s of 1080p 30 fps work
+    with pytest.raises(media.MediaWorkError, match="HINDSIGHT_API_KB_MAX_VIDEO_WORK_SECONDS"):
+        list(media.split_media(video, "video", window_seconds=30, overlap_seconds=5, max_seconds=60, max_video_work_seconds=1))  # fmt: skip
+    monkeypatch.setattr(media, "_cut", lambda *a, **k: pytest.fail("decoded a video over its limit"))
+    with pytest.raises(media.MediaWorkError):
+        list(media.split_media(video, "video", window_seconds=30, overlap_seconds=5, max_seconds=60, max_video_work_seconds=1))  # fmt: skip
+
+
+def test_a_video_whose_header_understates_its_frames_stops_at_the_limit(monkeypatch):
+    video = _tone(8, video=True)
+    real = media.probe(video)
+    assert len(list(media.split_media(video, "video", window_seconds=30, overlap_seconds=5, max_seconds=60, max_video_work_seconds=2))) == 1  # fmt: skip
+    # A header claiming 0.5 fps passes the estimate (0.1 s of work); the decode counts the 40 real frames.
+    monkeypatch.setattr(media, "probe", lambda data: replace(real, fps=0.5))
+    with pytest.raises(media.MediaWorkError, match="more work to cut than its header showed"):
+        list(media.split_media(video, "video", window_seconds=30, overlap_seconds=5, max_seconds=60, max_video_work_seconds=0.5))  # fmt: skip
+
+
+def test_an_image_over_the_pixel_limit_is_refused_before_it_is_decoded():
+    big = _png((10, 20, 30), size=(2000, 1000))  # 2 MP
+    with pytest.raises(media.MediaError, match="limit is 1 MP"):
+        media.split_image(big, max_megapixels=1)
+    assert len(media.split_image(big, max_megapixels=2)) == 1
+
+
+def test_the_heic_fallback_is_not_a_way_around_the_pixel_limit():
+    # What Pillow cannot read goes to PyAV (HEIC); its picture size is checked before decoding too.
+    import av
+    import numpy as np
+
+    out = io.BytesIO()
+    with av.open(out, "w", format="mp4") as dst:
+        v = dst.add_stream("libx264", rate=1)
+        v.width, v.height, v.pix_fmt = 2000, 1000, "yuv420p"
+        dst.mux(v.encode(av.VideoFrame.from_ndarray(np.zeros((1000, 2000, 3), np.uint8), format="rgb24")))
+        dst.mux(v.encode(None))
+    with pytest.raises(media.MediaError, match="limit is 1 MP"):
+        media.split_image(out.getvalue(), max_megapixels=1)
+    assert len(media.split_image(out.getvalue(), max_megapixels=2)) == 1
+
+
+async def test_a_media_type_can_have_its_own_size_limit(api_client, kb, monkeypatch):
+    from hindsight_api.config import clear_config_cache
+
+    monkeypatch.setenv("HINDSIGHT_API_KB_MAX_FILE_MB_BY_MEDIA_TYPE", "image=1")
+    clear_config_cache()
+    try:
+        payload = b"\0" * (1024 * 1024 + 1)  # over 1 MB; never decoded, the size is checked first
+        r = await _upload(api_client, kb, [("big.png", payload, "image/png")])
+        assert r.status_code == 413 and "the limit for image is 1MB" in r.json()["detail"], r.text
+        # Every other type keeps the server's limit (500 MB).
+        r = await _upload(api_client, kb, [("big.txt", b"word " * 300_000, "text/plain")])
+        assert r.status_code == 202, r.text
+    finally:
+        monkeypatch.delenv("HINDSIGHT_API_KB_MAX_FILE_MB_BY_MEDIA_TYPE")
+        clear_config_cache()
+
+
+# pdf.js's test/pdfs/Pages-tree-refs.pdf: page 2's page tree loops back on itself ("Failed to load page").
+_BROKEN_PAGE_PDF = (
+    "JVBERi0xLjcKCjEgMCBvYmoKICA8PCAvVHlwZSAvQ2F0YWxvZwogICAgIC9QYWdlcyAyIDAgUgogID4+CmVuZG9iagoKMiAwIG9i"
+    "agogIDw8IC9UeXBlIC9QYWdlcwogICAgIC9LaWRzIFs2IDAgUiAzIDAgUl0KICAgICAvQ291bnQgMgogICAgIC9NZWRpYUJveCBb"
+    "MCAwIDU5NSA4NDJdCiAgPj4KZW5kb2JqCgozIDAgb2JqCiAgPDwgL1R5cGUgL1BhZ2VzCiAgICAgL0tpZHMgWzQgMCBSXQogICAg"
+    "IC9Db3VudCAxCiAgICAgL01lZGlhQm94IFswIDAgNTk1IDg0Ml0KICA+PgplbmRvYmoKCjQgMCBvYmoKICA8PCAvVHlwZSAvUGFn"
+    "ZXMKICAgICAvS2lkcyBbNSAwIFJdCiAgICAgL0NvdW50IDEKICAgICAvTWVkaWFCb3ggWzAgMCA1OTUgODQyXQogID4+CmVuZG9i"
+    "agoKNSAwIG9iagogIDw8IC9UeXBlIC9QYWdlcwogICAgIC9LaWRzIFszIDAgUl0KICAgICAvQ291bnQgMQogICAgIC9NZWRpYUJv"
+    "eCBbMCAwIDU5NSA4NDJdCiAgPj4KZW5kb2JqCgo2IDAgb2JqCiAgPDwgL1R5cGUgL1BhZ2UKICAgICAvUGFyZW50IDIgMCBSCiAg"
+    "ICAgL1Jlc291cmNlcwogICAgICA8PCAvRm9udAogICAgICAgICAgPDwgL0YxCiAgICAgICAgICAgICAgPDwgL1R5cGUgL0ZvbnQK"
+    "ICAgICAgICAgICAgICAgICAvU3VidHlwZSAvVHlwZTEKICAgICAgICAgICAgICAgICAvQmFzZUZvbnQgL0NvdXJpZXIKICAgICAg"
+    "ICAgICAgICA+PgogICAgICAgICAgPj4KICAgICAgPj4KICAgICAvQ29udGVudHMgWzcgMCBSXQogID4+CmVuZG9iagoKNyAwIG9i"
+    "agogIDw8IC9MZW5ndGggNjkgPj4Kc3RyZWFtCiAgQlQKICAgIC9GMSAyMiBUZgogICAgMzAgODAwIFRkCiAgICAoVGVzdGNhc2U6"
+    "ICdQYWdlcyBsb29wJykgVGoKICBFVAplbmRzdHJlYW0KZW5kb2JqCgp4cmVmCjAgOAowMDAwMDAwMDAwIDY1NTM1IGYgCjAwMDAw"
+    "MDAwMTAgMDAwMDAgbiAKMDAwMDAwMDA2OSAwMDAwMCBuIAowMDAwMDAwMTc2IDAwMDAwIG4gCjAwMDAwMDAyNzcgMDAwMDAgbiAK"
+    "MDAwMDAwMDM3OCAwMDAwMCBuIAowMDAwMDAwNDc5IDAwMDAwIG4gCjAwMDAwMDA3NDQgMDAwMDAgbiAKdHJhaWxlcgogIDw8IC9S"
+    "b290IDEgMCBSCiAgICAgL1NpemUgOAogID4+CnN0YXJ0eHJlZgo4NjYKJSVFT0YK"
+)
+
+
+def test_a_pdf_page_that_cannot_load_is_skipped_and_the_rest_kept():
+    # Raised, the page error was retried three times and lost page 1 with it.
+    pages = list(media.split_pdf(base64.b64decode(_BROKEN_PAGE_PDF), page_pixels=256, max_pages=10))
+    assert [p.page for p in pages] == [1] and pages[0].data
+
+
+def test_unreadable_media_is_a_media_error():
+    with pytest.raises(media.MediaError, match="unreadable media"):
+        list(media.split_media(b"not a video", "video", window_seconds=30, overlap_seconds=5, max_seconds=60))
 
 
 # --- HTTP ---------------------------------------------------------------------------------------
@@ -306,16 +454,16 @@ async def test_a_bank_config_starts_on_the_server_defaults_and_shows_no_system_s
     assert r.json() == {
         "bank_id": kb,
         "config": {
-            "text_passage_tokens": c.knowledge_text_passage_tokens,
-            "pdf_page_pixels": c.knowledge_pdf_page_pixels,
-            "pdf_bands": c.knowledge_pdf_bands,
-            "image_tokens": c.knowledge_image_tokens,
-            "audio_window_seconds": c.knowledge_audio_window_seconds,
-            "video_window_seconds": c.knowledge_video_window_seconds,
-            "media_overlap_seconds": c.knowledge_media_overlap_seconds,
-            "max_media_seconds": c.knowledge_max_media_seconds,
-            "max_pdf_pages": c.knowledge_max_pdf_pages,
-            "disabled_media_types": sorted(c.knowledge_disabled_media_types),
+            "text_passage_tokens": c.kb_text_passage_tokens,
+            "pdf_page_pixels": c.kb_pdf_page_pixels,
+            "pdf_bands": c.kb_pdf_bands,
+            "image_tokens": c.kb_image_tokens,
+            "audio_window_seconds": c.kb_audio_window_seconds,
+            "video_window_seconds": c.kb_video_window_seconds,
+            "media_overlap_seconds": c.kb_media_overlap_seconds,
+            "max_media_seconds": c.kb_max_media_seconds,
+            "max_pdf_pages": c.kb_max_pdf_pages,
+            "disabled_media_types": sorted(c.kb_disabled_media_types),
         },
         "overrides": {},
     }
@@ -379,13 +527,15 @@ async def test_a_bank_config_refuses_what_a_bank_may_not_set(api_client, kb):
     # Models, providers, keys and the server's limits are the server's: named back, nothing written.
     detail = await refused({"embeddings_model": "x", "max_file_mb": 1, "text_passage_tokens": 64})
     assert "embeddings_model" in detail and "max_file_mb" in detail
-    assert "knowledge_text_passage_tokens" in await refused({"knowledge_text_passage_tokens": 64})
+    assert "kb_text_passage_tokens" in await refused({"kb_text_passage_tokens": 64})
     assert "text_passage_tokens" in await refused({"text_passage_tokens": 0})
     assert "text_passage_tokens" in await refused({"text_passage_tokens": "64"})
     assert "image_tokens" in await refused({"image_tokens": 5000})
     assert "disabled_media_types" in await refused({"disabled_media_types": ["pictures"]})
     assert "media_overlap_seconds" in await refused({"media_overlap_seconds": 30, "video_window_seconds": 30})
-    over = get_config().knowledge_max_pdf_pages + 1
+    # More than half a window: each overlap second is cut and stored again.
+    assert "at most half" in await refused({"media_overlap_seconds": 16, "video_window_seconds": 30})
+    over = get_config().kb_max_pdf_pages + 1
     assert "server's limit" in await refused({"max_pdf_pages": over})
     assert (await api_client.get(f"{KB}/{kb}/config")).json()["overrides"] == {}
 
@@ -474,6 +624,124 @@ async def test_tag_and_media_type_filters_only_keep_what_the_caller_asked_for(ap
     assert bad.status_code == 422
 
 
+async def test_tags_match_and_tag_groups_follow_memory_recall_rules(api_client, kb):
+    await _upload(
+        api_client,
+        kb,
+        [(f"{n}.png", _png((255 - i, i, 0)), "image/png") for i, n in enumerate("abc")],
+        documents=[
+            {"document_id": "a", "tags": ["cloud", "v2"]},
+            {"document_id": "b", "tags": ["oss"]},
+            {"document_id": "c"},
+        ],
+    )
+
+    async def ids(**body) -> list[str]:
+        return sorted(r["document_id"] for r in await _search(api_client, kb, query="red", **body))
+
+    # any / all keep untagged documents, the _strict modes and exact drop them: as memory recall does.
+    assert await ids(tags=["oss"]) == ["b", "c"]
+    assert await ids(tags=["oss"], tags_match="any_strict") == ["b"]
+    assert await ids(tags=["cloud", "v2"], tags_match="all") == ["a", "c"]
+    assert await ids(tags=["cloud", "v2"], tags_match="all_strict") == ["a"]
+    assert await ids(tags=["cloud"], tags_match="exact") == []
+    assert await ids(tags=["v2", "cloud"], tags_match="exact") == ["a"]
+    assert await ids(tags=[], tags_match="exact") == ["c"]
+
+    strict = lambda *tags: {"tags": list(tags), "match": "any_strict"}  # noqa: E731
+    assert await ids(tag_groups=[{"or": [strict("oss"), strict("v2")]}]) == ["a", "b"]
+    assert await ids(tag_groups=[{"not": strict("oss")}]) == ["a", "c"]
+    assert await ids(tag_groups=[{"and": [strict("cloud"), {"not": strict("oss")}]}]) == ["a"]
+    # Fuzzy leaves resolve against this bank's own document tags.
+    fuzzy = {"tags": ["clouds"], "match": "any_strict", "resolve": "fuzzy"}
+    assert await ids(tag_groups=[fuzzy]) == ["a"]
+    # Tags and groups AND together.
+    assert await ids(tags=["oss"], tags_match="any", tag_groups=[{"not": strict("oss")}]) == ["c"]
+
+
+async def _linked_memory_bank(api_client, kb: str, **settings) -> str:
+    mem_bank = f"mem-{uuid.uuid4().hex[:8]}"
+    await api_client.post(f"/v1/default/banks/{mem_bank}/memories", json={"items": [{"content": "Red cars."}]})
+    r = await api_client.patch(
+        f"/v1/default/banks/{mem_bank}/config", json={"updates": {"knowledge_banks": [kb], **settings}}
+    )
+    assert r.status_code == 200, r.text
+    return mem_bank
+
+
+async def test_reflect_searches_linked_banks_with_its_tags_and_the_banks_media_types(
+    api_client, memory, kb, request_context
+):
+    from hindsight_api.engine.reflect.tools import tool_recall
+
+    await _upload(
+        api_client,
+        kb,
+        [("keys.png", _png((255, 0, 0)), "image/png"), ("notes.txt", b"red notes for team b", "text/plain")],
+        documents=[{"document_id": "keys", "tags": ["team:a"]}, {"document_id": "notes", "tags": ["team:b"]}],
+    )
+
+    async def docs(mem_bank: str, **kwargs) -> list[str]:
+        out = await tool_recall(memory, mem_bank, "red", request_context, include_documents=True, **kwargs)
+        return sorted(d["document_id"] for d in out.get("documents", []))
+
+    tagged = await _linked_memory_bank(api_client, kb)
+    assert await docs(tagged) == ["keys", "notes"]
+    assert await docs(tagged, tags=["team:a"], tags_match="any_strict") == ["keys"]
+    from hindsight_api.engine.search.tags import TagGroupLeaf
+
+    group = [TagGroupLeaf(tags=["team:b"], match="any_strict")]
+    assert await docs(tagged, tag_groups=group) == ["notes"]
+
+    # With apply_tags off, the reflect's tags filter its memories only.
+    untagged = await _linked_memory_bank(api_client, kb, reflect_kb_search_apply_tags=False)
+    assert await docs(untagged, tags=["team:a"], tags_match="any_strict") == ["keys", "notes"]
+
+    text_only = await _linked_memory_bank(api_client, kb, reflect_kb_search_media_types=["text"])
+    assert await docs(text_only) == ["notes"]
+
+    bad = await api_client.patch(
+        f"/v1/default/banks/{text_only}/config", json={"updates": {"reflect_kb_search_media_types": ["hologram"]}}
+    )
+    assert bad.status_code == 400 and "hologram" in bad.text
+    # The pictures are the server's to set, not a bank's.
+    per_bank = await api_client.patch(
+        f"/v1/default/banks/{text_only}/config", json={"updates": {"reflect_kb_search_max_images": 2}}
+    )
+    assert per_bank.status_code == 400 and "reflect_kb_search_max_images" in per_bank.text
+    for bank in (tagged, untagged, text_only):
+        await memory.delete_bank(bank, request_context=request_context)
+
+
+async def test_reflect_hands_the_model_the_pictures_of_image_hits_up_to_its_cap(
+    api_client, memory, kb, request_context
+):
+    from hindsight_api.engine.reflect.tools import KB_IMAGES_KEY, tool_recall
+
+    await _upload(
+        api_client,
+        kb,
+        [
+            ("keys.png", _png((255, 0, 0)), "image/png"),
+            ("door.png", _png((250, 5, 5)), "image/png"),
+            ("notes.txt", b"red notes", "text/plain"),
+        ],
+    )
+    mem_bank = await _linked_memory_bank(api_client, kb)
+
+    out = await tool_recall(memory, mem_bank, "red", request_context, include_documents=True, kb_images=1)
+    labels = [p.label for p in out[KB_IMAGES_KEY]]
+    [picture] = out[KB_IMAGES_KEY]
+    assert picture.media_type == "image/png" and Image.open(io.BytesIO(picture.data)).size[0] > 0
+    # The hit it belongs to says so, under the same label; the text hit and the other image do not.
+    assert [d["picture"] for d in out["documents"] if "picture" in d] == labels
+    assert labels[0].startswith(("Picture of keys.png", "Picture of door.png"))
+
+    none = await tool_recall(memory, mem_bank, "red", request_context, include_documents=True)
+    assert KB_IMAGES_KEY not in none and not any("picture" in d for d in none["documents"])
+    await memory.delete_bank(mem_bank, request_context=request_context)
+
+
 async def test_rewriting_a_document_is_a_noop_when_unchanged_and_a_replace_otherwise(api_client, kb, fake_embedder):
     first = await _upload(api_client, kb, [("p.png", _png((255, 0, 0)), "image/png")], [{"document_id": "p"}])
     assert len(first.json()["operation_ids"]) == 1
@@ -492,6 +760,30 @@ async def test_rewriting_a_document_is_a_noop_when_unchanged_and_a_replace_other
     assert (await api_client.delete(f"{KB}/{kb}/documents/p")).status_code == 200
     assert (await api_client.get(f"{KB}/{kb}/documents/p")).status_code == 404
     assert await _search(api_client, kb, query="blue") == []
+
+
+async def test_a_document_id_with_slashes_is_reachable_on_every_document_route(api_client, kb):
+    # Path-like ids are natural when syncing a docs tree (#6910); the routes must take them
+    # raw or as %2F, like the memory-bank document routes (#92).
+    doc_id = "guides/setup/page"
+    r = await _upload(api_client, kb, [("page.png", _png((255, 0, 0)), "image/png")], [{"document_id": doc_id}])
+    assert r.status_code == 202, r.text
+
+    for path in (doc_id, "guides%2Fsetup%2Fpage"):
+        detail = await api_client.get(f"{KB}/{kb}/documents/{path}")
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["document_id"] == doc_id
+    detail = detail.json()
+    # The URLs the API hands out work too, and the suffixed routes are not swallowed into the id.
+    original = await api_client.get(detail["document_url"])
+    assert original.status_code == 200 and original.headers["content-type"] == "image/png"
+    media = await api_client.get(detail["passages"][0]["passage_url"])
+    assert media.status_code == 200 and media.headers["content-type"] == "image/png"
+    assert (await api_client.get(f"{KB}/{kb}/documents/{doc_id}/file")).status_code == 200
+    assert (await api_client.get(f"{KB}/{kb}/documents/{doc_id}/passages/0/media")).status_code == 200
+
+    assert (await api_client.delete(f"{KB}/{kb}/documents/{doc_id}")).status_code == 200
+    assert (await api_client.get(f"{KB}/{kb}/documents/{doc_id}")).status_code == 404
 
 
 async def test_bad_writes_are_refused_or_reported_never_silently_dropped(api_client, kb, fake_embedder):
@@ -514,7 +806,6 @@ async def test_bad_writes_are_refused_or_reported_never_silently_dropped(api_cli
     assert (await api_client.post(f"{KB}/{kb}/search", json={})).status_code == 400
 
 
-@needs_ffmpeg
 async def test_audio_and_video_passages_carry_their_time_ranges_and_clips(api_client, kb):
     await _upload(
         api_client,
@@ -570,6 +861,392 @@ async def test_reflect_recall_tool_returns_linked_documents_as_the_authority(api
     await memory.delete_bank(mem_bank, request_context=request_context)
 
 
+class _JudgeByPicture:
+    """A knowledge reranker that scores the documents it is sent by their pictures: the bluer, the more
+    relevant; a text document, not at all. ``settings`` are the server's knowledge reranker settings."""
+
+    def __init__(self) -> None:
+        self.settings: dict[str, object] = {"kb_reranker_images": True, "kb_reranker_query_images": True}
+        self.pictures: list[Image.Image] = []
+        self.texts: list[str] = []
+        self.requests: list[int] = []  # how many documents each request held
+        self.queries: list[str | dict[str, str]] = []
+
+    async def scores(self, query, documents):
+        self.requests.append(len(documents))
+        self.queries.append(query)
+        scores = []
+        for document in documents:
+            if isinstance(document, str):
+                self.texts.append(document)
+                scores.append(0.0)
+                continue
+            assert document["type"] == "image" and isinstance(document["text"], str)
+            picture = Image.open(io.BytesIO(base64.b64decode(document["b64"]))).convert("RGB")
+            self.pictures.append(picture)
+            scores.append(picture.resize((1, 1)).getpixel((0, 0))[2] / 255)
+        return scores
+
+
+@pytest.fixture
+def judge(memory, monkeypatch):
+    from hindsight_api import config as config_module
+    from hindsight_api.knowledge import service as service_module
+
+    fake = _JudgeByPicture()
+    monkeypatch.setattr(
+        service_module,
+        "get_config",
+        lambda: config_module.StaticConfigProxy(replace(config_module._get_raw_config(), **fake.settings)),
+    )
+    service = get_knowledge_service(memory)
+    previous = service._reranker, service._reranker_resolved
+    service._reranker, service._reranker_resolved = fake, True  # type: ignore[assignment]
+    yield fake
+    service._reranker, service._reranker_resolved = previous
+
+
+async def test_the_reranker_reranks_search_hits_by_their_pictures(api_client, kb, judge):
+    await _upload(
+        api_client,
+        kb,
+        [
+            ("manual.pdf", _pdf((250, 10, 10), (10, 10, 250)), "application/pdf"),
+            ("demo.mp4", _tone(6, video=True), "video/mp4"),
+        ],
+        [{"document_id": "manual"}, {"document_id": "demo"}],
+    )
+    r = await api_client.post(
+        f"{KB}/{kb}/ingest",
+        json={"items": [{"document_id": "faq", "text": "red pages and blue pages", "filename": "faq.md"}]},
+    )
+    assert r.status_code == 200, r.text
+
+    hits = await _search(api_client, kb, query="red")
+    assert {h["document_id"] for h in hits} == {"manual", "demo", "faq"}
+    assert judge.texts == ["red pages and blue pages"]  # a text hit is shown by its text, with no picture
+    # The two pages by their pictures, at most 1024 a side; the video is not shown (four stills ranked
+    # clips worse than search alone), it keeps its search place.
+    sizes = [picture.size for picture in judge.pictures]
+    assert len(sizes) == 2 and all(max(size) <= 1024 for size in sizes)
+    blue = next(p for p in judge.pictures if p.resize((1, 1)).getpixel((0, 0))[2] > 128)
+    assert blue.size != (1024, 1024)  # a page keeps its shape: no video grid was made
+    # All three in one request (they fit), and the blue page leads.
+    assert judge.requests == [3]
+    assert (hits[0]["document_id"], hits[0]["page"]) == ("manual", 2)
+
+    # A text search sends its query as the plain string.
+    assert judge.queries == ["red"]
+
+
+def _count_database_use(monkeypatch, memory) -> dict[str, int]:
+    """Connections the knowledge code takes, statements it runs on them, and file reads, as they happen."""
+    import contextlib
+
+    from hindsight_api.knowledge import service as service_module
+    from hindsight_api.knowledge import store as store_module
+
+    use = {"connections": 0, "statements": 0, "file_reads": 0, "file_batches": 0}
+    real_acquire = store_module.acquire_with_retry
+
+    class Counted:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def __getattr__(self, name):
+            attr = getattr(self._conn, name)
+            if name not in ("fetch", "fetchrow", "fetchval", "execute"):
+                return attr
+
+            async def counted(*args, **kwargs):
+                use["statements"] += 1
+                return await attr(*args, **kwargs)
+
+            return counted
+
+    @contextlib.asynccontextmanager
+    async def acquire(*args, **kwargs):
+        async with real_acquire(*args, **kwargs) as conn:
+            use["connections"] += 1
+            yield Counted(conn)
+
+    monkeypatch.setattr(store_module, "acquire_with_retry", acquire)
+    monkeypatch.setattr(service_module, "acquire_with_retry", acquire)
+    storage = memory._file_storage
+    real_retrieve, real_many = storage.retrieve, storage.retrieve_many
+
+    async def retrieve(key):
+        use["file_reads"] += 1
+        return await real_retrieve(key)
+
+    async def retrieve_many(keys):
+        use["file_batches"] += 1
+        return await real_many(keys)
+
+    monkeypatch.setattr(storage, "retrieve", retrieve)
+    monkeypatch.setattr(storage, "retrieve_many", retrieve_many)
+    return use
+
+
+async def test_a_search_takes_one_connection_and_reads_its_pictures_at_once(api_client, memory, kb, judge, monkeypatch):
+    # The bank check, the keyword words' rarity, the candidates and their scores are one statement, the best
+    # pages' sentence vectors a second, the text around the hits a third: one connection. It was six (and a
+    # transaction for the scan settings), plus one per page picture shown to the reranker, all at once.
+    await _upload(
+        api_client,
+        kb,
+        [("manual.pdf", _pdf((250, 10, 10), (10, 10, 250)), "application/pdf")],
+        [{"document_id": "manual"}],
+    )
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "faq", "text": "red pages"}]})
+    assert r.status_code == 200, r.text
+    use = _count_database_use(monkeypatch, memory)
+    hits = await _search(api_client, kb, query="red pages")
+    assert {h["document_id"] for h in hits} == {"manual", "faq"}
+    assert len(judge.pictures) == 2  # both pages shown by their pictures
+    assert use == {"connections": 1, "statements": 3, "file_reads": 0, "file_batches": 1}
+    # A bank that is not a knowledge bank is found out by the same statement.
+    use.update(connections=0, statements=0)
+    assert (await api_client.post(f"{KB}/kb-missing/search", json={"query": "x"})).status_code == 404
+    assert (use["connections"], use["statements"]) == (1, 1)
+    # Fuzzy tags are resolved against the bank's tags first: the bank is checked before, still a 404.
+    fuzzy = {"query": "x", "tag_groups": [{"tags": ["clouds"], "match": "any", "resolve": "fuzzy"}]}
+    assert (await api_client.post(f"{KB}/kb-missing/search", json=fuzzy)).status_code == 404
+
+
+async def test_a_search_by_an_image_sends_the_picture_as_the_query_even_without_text(api_client, kb, judge):
+    await _upload(
+        api_client,
+        kb,
+        [("manual.pdf", _pdf((250, 10, 10), (10, 10, 250)), "application/pdf")],
+        [{"document_id": "manual"}],
+    )
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "faq", "text": "some notes"}]})
+    assert r.status_code == 200, r.text
+    photo = _png((0, 0, 255), size=(300, 300))
+    b64 = base64.b64encode(photo).decode()
+
+    await _search(api_client, kb, query_image=b64)
+    (query,) = judge.queries
+    assert isinstance(query, dict) and set(query) == {"type", "b64"} and query["type"] == "image"
+    sent = Image.open(io.BytesIO(base64.b64decode(query["b64"])))
+    assert sent.format == "JPEG" and sent.size == (300, 300)
+    assert judge.requests == [3]  # reranked: the pages and the note in one request
+
+    judge.queries.clear()
+    await _search(api_client, kb, query="blue", query_image=b64)
+    (query,) = judge.queries
+    assert isinstance(query, dict) and query["text"] == "blue" and query["type"] == "image"
+
+    # A reranker that reads no images is sent the text, and an image alone is not reranked.
+    judge.settings["kb_reranker_images"] = False
+    judge.queries.clear()
+    await _search(api_client, kb, query="blue", query_image=b64)
+    assert judge.queries == ["blue"]
+    judge.queries.clear()
+    await _search(api_client, kb, query_image=b64)
+    assert judge.queries == []
+
+
+async def test_a_search_can_skip_the_reranker(api_client, kb, judge):
+    items = [{"document_id": "faq", "text": "a blue note"}, {"document_id": "faq2", "text": "another blue note"}]
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": items})
+    assert r.status_code == 200, r.text
+
+    await _search(api_client, kb, query="blue")
+    assert judge.queries == ["blue"]  # a configured reranker reranks a search that says nothing
+    hits = await _search(api_client, kb, query="blue", enable_reranking=False)
+    assert judge.queries == ["blue"] and {h["document_id"] for h in hits} == {"faq", "faq2"}  # skipped
+    await _search(api_client, kb, query="blue", enable_reranking=True)
+    assert judge.queries == ["blue", "blue"]
+
+
+async def test_the_server_can_turn_the_reranker_off_by_default(api_client, kb, judge):
+    items = [{"document_id": "faq", "text": "a blue note"}, {"document_id": "faq2", "text": "another blue note"}]
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": items})
+    assert r.status_code == 200, r.text
+    judge.settings["kb_enable_reranking"] = False
+
+    await _search(api_client, kb, query="blue")
+    assert judge.queries == []  # a search that says nothing is not reranked
+    await _search(api_client, kb, query="blue", enable_reranking=True)
+    assert judge.queries == ["blue"]  # an explicit true still is
+
+
+async def test_the_query_picture_takes_its_share_of_the_rerank_window(api_client, kb, judge):
+    items = [{"document_id": f"note{i}", "text": f"note {i} about the blue key. " + "detail " * 140} for i in range(10)]
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": items})
+    assert r.status_code == 200, r.text
+    await _upload(api_client, kb, [("a.png", _png((0, 0, 255), size=(300, 300)), "image/png")], [{"document_id": "a"}])
+    judge.settings["kb_reranker_max_tokens"] = 4_000
+    image = base64.b64encode(_png((0, 0, 255), size=(300, 300))).decode()
+
+    await _search(api_client, kb, query="blue key", max_tokens=1_000_000)
+    await _search(api_client, kb, query="blue key", query_image=image, max_tokens=1_000_000)
+    by_text, with_picture = judge.requests
+    assert with_picture < by_text  # the picture's tokens come out of what the candidates may hold
+
+
+async def test_a_small_query_picture_is_enlarged_and_an_extreme_strip_left_out(api_client, kb, judge):
+    await _upload(api_client, kb, [("a.png", _png((0, 0, 255), size=(300, 300)), "image/png")], [{"document_id": "a"}])
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "faq", "text": "a blue note"}]})
+    assert r.status_code == 200, r.text
+
+    small = base64.b64encode(_png((0, 0, 255), size=(64, 64))).decode()
+    await _search(api_client, kb, query_image=small)
+    (query,) = judge.queries
+    assert Image.open(io.BytesIO(base64.b64decode(query["b64"]))).size == (280, 280)
+
+    # Aspect kept: 100x200 becomes 280x560.
+    judge.queries.clear()
+    await _search(api_client, kb, query_image=base64.b64encode(_png((0, 0, 255), size=(100, 200))).decode())
+    assert Image.open(io.BytesIO(base64.b64decode(judge.queries[0]["b64"]))).size == (280, 560)
+
+    # A 20x2000 strip cannot reach 280 on its short side within 1568 on the long one: left out.
+    judge.queries.clear()
+    strip = base64.b64encode(_png((0, 0, 255), size=(20, 2000))).decode()
+    await _search(api_client, kb, query_image=strip)
+    assert judge.queries == []
+    await _search(api_client, kb, query="blue", query_image=strip)
+    assert judge.queries == ["blue"]
+
+
+async def test_without_query_images_a_search_is_reranked_by_its_text_as_before(api_client, kb, judge):
+    judge.settings["kb_reranker_query_images"] = False
+    await _upload(api_client, kb, [("a.png", _png((0, 0, 255), size=(300, 300)), "image/png")], [{"document_id": "a"}])
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "faq", "text": "a blue note"}]})
+    assert r.status_code == 200, r.text
+    image = base64.b64encode(_png((0, 0, 255), size=(300, 300))).decode()
+
+    await _search(api_client, kb, query="blue", query_image=image)
+    assert judge.queries == ["blue"]  # the plain string, as before
+    judge.queries.clear()
+    await _search(api_client, kb, query_image=image)
+    assert judge.queries == []  # no text: not reranked
+
+
+async def test_a_search_by_a_video_is_reranked_by_its_text_only(api_client, kb, judge):
+    await _upload(api_client, kb, [("a.png", _png((0, 0, 255), size=(300, 300)), "image/png")], [{"document_id": "a"}])
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "faq", "text": "a blue note"}]})
+    assert r.status_code == 200, r.text
+    clip = base64.b64encode(_tone(6, video=True)).decode()
+    image = base64.b64encode(_png((0, 0, 255), size=(300, 300))).decode()
+
+    await _search(api_client, kb, query_video=clip)
+    await _search(api_client, kb, query_video=clip, query_image=image)
+    assert judge.queries == []
+    await _search(api_client, kb, query="blue", query_video=clip, query_image=image)
+    assert judge.queries == ["blue"]
+
+
+async def test_a_picture_too_small_for_the_reranker_is_judged_by_its_text(api_client, kb, judge):
+    # 64x64: image rerankers take no side under 280 px, and one refused image fails the whole request.
+    await _upload(api_client, kb, [("icon.png", _png((0, 0, 255)), "image/png")], [{"document_id": "icon"}])
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "faq", "text": "a blue icon"}]})
+    assert r.status_code == 200, r.text
+
+    hits = await _search(api_client, kb, query="blue icon")
+    assert {h["document_id"] for h in hits} == {"icon", "faq"}
+    assert judge.pictures == []
+
+
+async def test_a_reranker_without_images_judges_pages_by_their_text(api_client, kb, judge):
+    judge.settings["kb_reranker_images"] = False
+    pdf = _text_pdf("Emergency exits are on floor nine")
+    await _upload(api_client, kb, [("exits.pdf", pdf, "application/pdf")], [{"document_id": "exits"}])
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "faq", "text": "exits and floors"}]})
+    assert r.status_code == 200, r.text
+
+    r = await api_client.post(f"{KB}/{kb}/search", json={"query": "where are the exits"})
+    assert r.status_code == 200, r.text  # not a 503 for the picture it cannot take
+    assert judge.pictures == []
+    assert "Emergency exits are on floor nine" in judge.texts
+
+
+async def test_the_rerank_fills_one_request_and_a_low_budget_holds_less(api_client, kb, judge, monkeypatch):
+    from hindsight_api.knowledge import service as service_module
+
+    # Ten notes of ~150 tokens and a request of ~600: about three fit it.
+    items = [{"document_id": f"note{i}", "text": f"note {i} about the red key. " + "detail " * 140} for i in range(10)]
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": items})
+    assert r.status_code == 200, r.text
+    judge.settings["kb_reranker_max_tokens"] = 600
+
+    await _search(api_client, kb, query="red key", max_tokens=1_000_000)
+    assert len(judge.requests) == 1 and 1 < judge.requests[0] <= 3  # one request, as deep as it holds
+    shallow = judge.requests[0]
+
+    judge.settings["kb_reranker_max_tokens"] = 100_000
+    monkeypatch.setattr(service_module, "DEFAULT_KB_RERANKER_LOW_TOKENS", 600)
+    for budget, shown in (("low", shallow), ("mid", 10), ("high", 10)):
+        judge.requests.clear()
+        await _search(api_client, kb, query="red key", budget=budget, max_tokens=1_000_000)
+        assert judge.requests == [shown], budget
+
+
+async def test_a_long_page_is_shown_capped_to_the_context_it_gets(api_client, kb, judge):
+    # A PDF page's own text is not trimmed like a text hit's context: uncapped, one long page could
+    # fill the single request every candidate shares.
+    judge.settings["kb_reranker_images"] = False
+    pdf = _text_pdf("Emergency exits " + "floor nine " * 3000)
+    await _upload(api_client, kb, [("exits.pdf", pdf, "application/pdf")], [{"document_id": "exits"}])
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "faq", "text": "exits and floors"}]})
+    assert r.status_code == 200, r.text
+
+    await _search(api_client, kb, query="where are the exits")
+    page = next(t for t in judge.texts if "floor nine" in t)
+    assert count_tokens(page) <= JUDGE_CONTEXT_TOKENS < count_tokens("floor nine " * 3000)
+
+
+async def test_pieces_of_one_short_document_are_judged_once(api_client, kb, judge):
+    # Sized for 256-token passages (this test is about how passages combine, not their size).
+    assert (
+        await api_client.patch(f"{KB}/{kb}/config", json={"updates": {"text_passage_tokens": 256}})
+    ).status_code == 200
+    # A guide long enough for several passages, short enough to be judged whole: every passage would show
+    # the reranker the same text, so it is one candidate.
+    guide = "\n\n".join(f"Step {i}. Rotate the red key in the console. " + "detail " * 60 for i in range(6))
+    items = [{"document_id": "guide", "text": guide}, {"document_id": "note", "text": "a red note"}]
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": items})
+    assert r.status_code == 200, r.text
+    assert (await api_client.get(f"{KB}/{kb}")).json()["passage_count"] > 2  # the guide was split
+
+    hits = await _search(api_client, kb, query="red key", max_tokens=1_000_000)
+    assert {h["document_id"] for h in hits} == {"guide", "note"}
+    assert len(judge.texts) == 2  # the guide once, whole, and the note
+    assert any(text.count("Step") == 6 for text in judge.texts)
+
+
+async def test_a_text_hit_is_judged_alone_under_its_document_title(api_client, kb, judge):
+    # Three clauses of a contract, a 512-token passage each: the reranker is shown the asked clause by
+    # itself (TEXT_JUDGE_TOKENS), not its neighbours, and under the document's title, as it was embedded.
+    clauses = [f"Clause {i}. " + ("The red key is returned. " if i == 1 else "") + "term " * 420 for i in range(3)]
+    item = {"document_id": "supply", "text": "\n\n".join(clauses), "filename": "supply_agreement.txt"}
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [item]})
+    assert r.status_code == 200, r.text
+    assert (await api_client.get(f"{KB}/{kb}")).json()["passage_count"] == 3
+
+    await _search(api_client, kb, query="red key", max_tokens=1_000_000)
+    asked = next(t for t in judge.texts if "red key" in t)
+    assert asked.startswith("Document: supply agreement\n\nClause 1.")
+    assert "Clause 0." not in asked and "Clause 2." not in asked
+
+
+async def test_a_failing_reranker_is_reported_as_itself(api_client, kb, judge, monkeypatch):
+    r = await api_client.post(
+        f"{KB}/{kb}/ingest",
+        json={"items": [{"document_id": d, "text": f"{d} guide"} for d in ("keys", "billing")]},
+    )
+    assert r.status_code == 200, r.text
+
+    async def down(*args, **kwargs):
+        raise UpstreamHTTPError(400, "bad request", {}, "http://rerank")
+
+    monkeypatch.setattr(judge, "scores", down)
+    r = await api_client.post(f"{KB}/{kb}/search", json={"query": "guide"})
+    assert r.status_code == 503 and "knowledge reranker" in r.json()["detail"], r.text
+
+
 async def test_bank_list_pages_and_searches_by_id(api_client, fake_embedder):
     tag = uuid.uuid4().hex[:8]
     ids = [f"kb-{tag}-{n}" for n in range(3)]
@@ -595,7 +1272,7 @@ async def test_knowledge_banks_are_hidden_when_the_flag_is_off(api_client, memor
     await api_client.post(f"/v1/default/banks/{mem_bank}/memories", json={"items": [{"content": "Red cars."}]})
     await api_client.patch(f"/v1/default/banks/{mem_bank}/config", json={"updates": {"knowledge_banks": [kb]}})
 
-    monkeypatch.setenv("HINDSIGHT_API_ENABLE_KNOWLEDGE_BANKS", "false")
+    monkeypatch.setenv("HINDSIGHT_API_ENABLE_KB", "false")
     clear_config_cache()
     assert (await api_client.get("/v1/version")).json()["features"]["knowledge_banks"] is False
     assert (await api_client.get(KB)).status_code == 404
@@ -605,7 +1282,7 @@ async def test_knowledge_banks_are_hidden_when_the_flag_is_off(api_client, memor
 
     assert "documents" not in await tool_recall(memory, mem_bank, "red", request_context, include_documents=True)
 
-    monkeypatch.setenv("HINDSIGHT_API_ENABLE_KNOWLEDGE_BANKS", "true")
+    monkeypatch.setenv("HINDSIGHT_API_ENABLE_KB", "true")
     clear_config_cache()
     assert (await api_client.get("/v1/version")).json()["features"]["knowledge_banks"] is True
     assert (await api_client.get(f"{KB}/{kb}")).status_code == 200
@@ -619,7 +1296,7 @@ async def _scored(memory, bank_id: str, query: str) -> list:
 
     request = SearchRequest(query=query, query_image=None, filters=SearchFilters())
     service = get_knowledge_service(memory)
-    return await service._search(bank_id, request, await service._embed_query(request))
+    return (await service._search(bank_id, request, await service._embed_query(request), rerank=False)).hits
 
 
 async def test_pdf_pages_are_scored_from_image_bands_and_text_layer(api_client, memory, kb, monkeypatch):
@@ -631,16 +1308,94 @@ async def test_pdf_pages_are_scored_from_image_bands_and_text_layer(api_client, 
     doc = (await api_client.get(f"{KB}/{kb}/documents")).json()["documents"][0]
     assert doc["passage_count"] == 1  # one page = one passage, however many vectors it is stored as
     # Text weight 0: the score is the page image (+ bands) alone, which says nothing about invoices to the fake.
-    monkeypatch.setenv("HINDSIGHT_API_KNOWLEDGE_PDF_TEXT_WEIGHT", "0")
+    monkeypatch.setenv("HINDSIGHT_API_KB_PDF_TEXT_WEIGHT", "0")
     clear_config_cache()
     # The page's own score, before the keyword mix rescales the candidates (one page alone is 1.0 there).
     assert (await _scored(memory, kb, "invoice"))[0].explain.passage_score < 0.5
     # The default weight brings in the page's text layer (whole page and 128-token units).
-    monkeypatch.setenv("HINDSIGHT_API_KNOWLEDGE_PDF_TEXT_WEIGHT", "0.6")
+    monkeypatch.setenv("HINDSIGHT_API_KB_PDF_TEXT_WEIGHT", "0.6")
     clear_config_cache()
     top = (await _scored(memory, kb, "invoice"))[0]
     assert top.explain.passage_score > 0.5 and top.passage.text == text and top.passage.page == 1
     assert "score" not in (await _search(api_client, kb, query="invoice"))[0]
+
+
+def test_candidates_fill_the_window_in_search_order():
+    from hindsight_api.knowledge.service import fitting
+
+    assert fitting([4, 4, 4], 10) == 2  # the third does not fit
+    assert fitting([4, 7, 2], 10) == 1  # in order: a later small one never jumps ahead
+    assert fitting([12, 3], 10) == 1  # the first always goes, even over the window
+    assert fitting([3, 3], 10) == 2
+
+
+def test_the_scores_reorder_the_candidates_and_leave_a_video_in_place():
+    from hindsight_api.knowledge.service import reranked_order
+
+    one = ["d", "d", "d"]  # inside one document the reranker's order is the order
+    assert reranked_order([0, 1, 2], {0: 0.05, 1: 0.05, 2: 0.9}, one) == [2, 0, 1]  # a tie keeps the search's order
+    # Candidate 1 (a video) was not shown: it keeps its place, the others swap around it.
+    assert reranked_order([0, 1, 2], {0: 0.05, 2: 0.95}, one) == [2, 1, 0]
+
+
+def test_the_reranker_picks_the_passage_and_the_search_the_document():
+    from hindsight_api.knowledge.service import reranked_order
+
+    # Candidates from few long documents: the search's best document ("asked") keeps the top even though the
+    # reranker likes the same clause of "other" a bit more; its best passage is first.
+    docs = ["asked"] * 6 + ["other"] * 2
+    scores = {0: 0.1, 1: 0.2, 2: 0.3, 3: 0.4, 4: 0.5, 5: 0.8, 6: 0.9, 7: 0.6}
+    assert reranked_order(list(range(8)), scores, docs)[0] == 5
+    # Each candidate a document of its own (a page): the document order is only the search's order again,
+    # and the reranker's order stands.
+    pages = ["p0", "p1", "p2"]
+    assert reranked_order([0, 1, 2], {0: 0.1, 1: 0.5, 2: 0.9}, pages) == [2, 1, 0]
+
+
+def test_only_text_passages_share_their_document_in_the_rerank_fusion():
+    from hindsight_api.knowledge.service import fusion_document
+    from hindsight_api.knowledge.store import KnowledgeDocument, KnowledgePassage, SearchHit
+
+    def hit(document_id: str, index: int, modality: str) -> SearchHit:
+        document = KnowledgeDocument(
+            document_id=document_id, filename=None, content_type="application/pdf", media_type="document",
+            size_bytes=0, storage_key=None, content_hash="h", status="ready", error=None, passage_count=9, tags=[],
+        )  # fmt: skip
+        return SearchHit(passage=KnowledgePassage(index=index, modality=modality), document=document, score=0.0)
+
+    # A contract's clauses are one document: the search's document order speaks for each of them.
+    assert fusion_document(hit("nda", 3, "text")) == fusion_document(hit("nda", 7, "text")) == "nda"
+    # A deck's pages (and a video's clips) each stand alone: the reranker saw the whole page.
+    assert fusion_document(hit("deck", 0, "image")) != fusion_document(hit("deck", 4, "image"))
+    assert fusion_document(hit("talk", 1, "video")) != fusion_document(hit("talk", 2, "video"))
+
+
+def test_a_text_hit_is_judged_with_the_passages_around_it():
+    from hindsight_api.knowledge.service import _around
+    from hindsight_api.knowledge.store import KnowledgePassage
+
+    run = [KnowledgePassage(index=i, modality="text", text=f"p{i} " + "word " * 20) for i in range(2, 9)]
+    one = len(_around(run, 5, 10_000).split("\n\n"))
+    assert one == 7  # everything fits: the whole run, in order
+    # A tight budget grows one passage a side, from the hit outwards.
+    assert [t.split()[0] for t in _around(run, 5, 70).split("\n\n")] == ["p4", "p5", "p6"]
+    # At the edge of the document it keeps growing on the side that has passages.
+    assert [t.split()[0] for t in _around(run, 2, 70).split("\n\n")] == ["p2", "p3", "p4"]
+    assert _around(run, 99, 1000) == ""  # a hit outside the run: the caller falls back to its own text
+
+
+def test_a_text_passage_is_also_found_by_its_window():
+    from hindsight_api.knowledge.store import page_score
+
+    text = "\n\n".join(f"Paragraph {i}. " + "word " * 80 for i in range(30))
+    drafts = media.split_text(text, tokens=128)
+    windows = [d.window_text for d in drafts]
+    assert all(windows) and 1 < len(set(windows)) < len(drafts)  # neighbours share a window
+    for d in drafts:
+        assert d.text in (d.window_text or "")
+    assert media.split_text("one short note", tokens=128)[0].window_text is None  # a window of one: none
+    # Its score is the better of itself and its window.
+    assert page_score(0.4, {"window": [0.7]}, 0.6) == 0.7 and page_score(0.8, {"window": [0.7]}, 0.6) == 0.8
 
 
 def test_page_score_follows_the_recipe():
@@ -719,7 +1474,11 @@ async def test_an_unreachable_remote_embedder_is_a_503_not_a_crash(api_client, k
 
 
 async def test_text_hits_come_back_with_neighbours_and_overlapping_windows_merge(api_client, kb):
-    # Each paragraph fills one passage at the default size (256 tokens), so passage i is paragraph i.
+    # Sized for 256-token passages (this test is about how passages combine, not their size).
+    assert (
+        await api_client.patch(f"{KB}/{kb}/config", json={"updates": {"text_passage_tokens": 256}})
+    ).status_code == 200
+    # Each paragraph fills one 256-token passage, so passage i is paragraph i.
     paragraphs = [f"Paragraph {i}: " + ("invoice " if i in (4, 5) else "filler ") * 180 for i in range(10)]
     r = await api_client.post(
         f"{KB}/{kb}/ingest",
@@ -867,6 +1626,42 @@ async def test_keywords_match_rare_words_in_every_language(api_client, kb):
     assert body["results"][0]["document_id"] == "en-hit"
 
 
+async def test_an_untitled_text_is_embedded_under_its_opening_and_its_best_documents_are_scored_whole(
+    api_client, kb, fake_embedder
+):
+    """A text with no file name gets its first words as its title (each passage then says what document it
+    is from), a named file keeps its name; every text passage of the best documents is a candidate."""
+    long = "\n\n".join(["Merger agreement between Acme and Beta."] + [f"Section {n}: the red box." for n in range(6)])
+    items = [
+        {"document_id": "deal", "text": long},
+        {"document_id": "named", "text": "a blue key", "filename": "keys.md"},
+    ]
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": items})
+    assert r.status_code == 200, r.text
+    titles = {i.title for call in fake_embedder.calls for i in call}
+    assert "keys" in titles and any(t and t.startswith("Merger agreement between Acme and Beta.") for t in titles)
+
+    trace = (await api_client.post(f"{KB}/{kb}/search", json={"query": "red", "trace": True})).json()["trace"]
+    arms = {a["name"]: a["results"] for a in trace["candidate_searches"]}
+    deal = {h["index"] for h in trace["hits"] if h["document_id"] == "deal"}
+    assert {r["index"] for r in arms["document"] if r["document_id"] == "deal"} == deal and len(deal) > 1
+
+
+async def test_a_question_word_rare_enough_on_its_own_stays_next_to_a_much_rarer_name(api_client, kb):
+    """In 300 passages a name in one has IDF ~5.3 and "termination", in 31, ~2.3: under half the name's,
+    so it was dropped and the search looked for the name alone. It clears KEYWORD_IDF_FLOOR (2.0)."""
+    docs = [("deal", "zorblat termination fee")]
+    docs += [(f"t-{n}", f"termination clause {n}") for n in range(30)]
+    docs += [(f"f-{n}", f"filler line {n}") for n in range(269)]
+    for start in range(0, len(docs), 100):  # an ingest takes at most 100 items
+        items = [{"document_id": d, "text": t} for d, t in docs[start : start + 100]]
+        r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": items})
+        assert r.status_code == 200, r.text
+    body = {"query": "zorblat termination", "trace": True}
+    terms = (await api_client.post(f"{KB}/{kb}/search", json=body)).json()["trace"]["keyword_terms"]
+    assert terms["zorblat"] > 2 * terms["termination"] and terms["termination"] >= 2.0
+
+
 async def test_a_search_needs_a_query_and_a_bank(api_client, kb):
     r = await api_client.post(f"{KB}/{kb}/search", json={})
     assert r.status_code == 400 and "query" in r.text
@@ -913,9 +1708,8 @@ def test_pdf_page_text_is_packed_by_whole_lines():
     assert all(count_tokens(u) <= 40 for u in media.pack_lines(long, tokens=40))
 
 
-def test_pdf_sentences_reference_pages_and_text_batches():
+def test_pdf_sentences_and_text_batches():
     from hindsight_api.knowledge.embedders import _token_batches
-    from hindsight_api.knowledge.store import is_reference_page
 
     text = "Employment rose sharply in 2023 across the EU.\nThe share of tempo-\nrary contracts fell to 12.6% (from 15.9%).\nShort.\nAnother sentence follows with enough words to stand alone."
     assert media.sentences(text) == [
@@ -923,9 +1717,6 @@ def test_pdf_sentences_reference_pages_and_text_batches():
         "The share of temporary contracts fell to 12.6% (from 15.9%).",  # joined across the line break
         "Short. Another sentence follows with enough words to stand alone.",  # too short alone: merged forward
     ]
-    references = "\n".join(f"Author {i}, A. ({2000 + i}), 'A title', Journal, vol. {i}, pp. 1-9." for i in range(8))
-    assert is_reference_page(references)
-    assert not is_reference_page("The employment rate (2023) rose.\n" + "Prose without citations here.\n" * 6)
     # Batches are cut by size, not count: many short sentences share a request, a long page text does not.
     short = [(i, "s" * 100) for i in range(60)]
     assert [len(b) for b in _token_batches(short, 8)] == [60]
@@ -934,27 +1725,9 @@ def test_pdf_sentences_reference_pages_and_text_batches():
     assert sum(len(b) for b in _token_batches([(i, "x") for i in range(200)], 8)) == 200  # nothing lost past the cap
 
 
-def test_a_reference_page_is_demoted_without_squashing_the_other_scores():
-    from hindsight_api.knowledge.store import final_scores
+def test_pages_lean_on_their_document():
+    from hindsight_api.knowledge.store import with_document_prior
 
-    # Two real pages, the better one with fewer keyword hits, and a reference list. Demoting the list inside
-    # the keyword fusion stretched the dense range so far that keywords alone decided the real pages.
-    dense = [0.80, 0.70, 0.79]
-    keyword = [1.0, 3.0, 9.0]
-    scores = final_scores(dense, keyword, 0.2, reference=[False, False, True], has_text=[True] * 3)
-    assert scores[0] > scores[1] > scores[2]  # dense still ranks the real pages; the list goes last
-    same = final_scores(dense, keyword, 0.2, reference=[False] * 3, has_text=[True] * 3)
-    assert scores[:2] == same[:2]  # the demotion does not move anyone else
-
-
-def test_pages_lean_on_the_image_when_their_text_is_junk_and_on_their_document():
-    from hindsight_api.knowledge.store import page_text_weight, with_document_prior
-
-    prose = "The employment rate of women rose across the member states in the last decade. " * 4
-    equations = "∂ψ/∂t = −iħ⁻¹ Hψ ; E = mc² ; λ = h/p ; 𝜓(𝑟,𝑡) = Σ cₙ φₙ e^(−iEₙt/ħ) ; " * 6
-    assert page_text_weight(prose, 0.6) == 0.6
-    assert page_text_weight(equations, 0.6) == 0.3
-    assert page_text_weight("short", 0.6) == 0.3  # almost no text layer
     # A page of the best-matching PDF overtakes a slightly better page of a weaker PDF...
     scores = with_document_prior(["deck", "deck", "other"], [0.80, 0.70, 0.72])
     assert scores[1] > scores[2]
@@ -1136,6 +1909,31 @@ async def test_an_ingest_of_many_documents_costs_a_fixed_number_of_calls(api_cli
     assert len(fake_embedder.calls) == math.ceil(100 / _EMBED_ROUND)
 
 
+async def test_a_file_that_fails_for_good_is_not_kept(api_client, memory, kb, monkeypatch):
+    deleted: list[str] = []
+    real_delete = memory._file_storage.delete
+
+    async def delete(key: str) -> None:
+        deleted.append(key)
+        await real_delete(key)
+
+    monkeypatch.setattr(memory._file_storage, "delete", delete)
+    assert (await api_client.patch(f"{KB}/{kb}/config", json={"updates": {"max_pdf_pages": 1}})).is_success
+    await _upload(api_client, kb, [("two.pdf", _pdf((250, 0, 0), (0, 0, 250)), "application/pdf")], [{"document_id": "p"}])  # fmt: skip
+    # The document stays, failed, with why; its file is gone from storage, not kept unaccounted for.
+    detail = (await api_client.get(f"{KB}/{kb}/documents/p")).json()
+    assert detail["status"] == "failed" and "the limit is 1" in detail["error"], detail
+    assert (await api_client.get(f"{KB}/{kb}/documents/p/file")).status_code == 404
+    assert len(deleted) == 1
+    with pytest.raises(FileNotFoundError):
+        await memory._file_storage.retrieve(deleted[0])
+    # Uploading it again, once it fits, starts over.
+    assert (await api_client.patch(f"{KB}/{kb}/config", json={"updates": {"max_pdf_pages": None}})).is_success
+    await _upload(api_client, kb, [("two.pdf", _pdf((250, 0, 0), (0, 0, 250)), "application/pdf")], [{"document_id": "p"}])  # fmt: skip
+    assert (await api_client.get(f"{KB}/{kb}/documents/p")).json()["status"] == "ready"
+    assert (await api_client.get(f"{KB}/{kb}/documents/p/file")).status_code == 200
+
+
 async def test_a_bad_document_fails_alone_and_a_sync_ingest_reports_it(api_client, kb):
     items = [
         {"document_id": "ok1", "text": "red"},
@@ -1156,11 +1954,11 @@ def child_bytes(monkeypatch):
     from hindsight_api.config import clear_config_cache
 
     def set_budget(n: int) -> None:
-        monkeypatch.setenv("HINDSIGHT_API_KNOWLEDGE_INGEST_CHILD_BYTES", str(n))
+        monkeypatch.setenv("HINDSIGHT_API_KB_INGEST_CHILD_BYTES", str(n))
         clear_config_cache()
 
     yield set_budget
-    monkeypatch.delenv("HINDSIGHT_API_KNOWLEDGE_INGEST_CHILD_BYTES", raising=False)
+    monkeypatch.delenv("HINDSIGHT_API_KB_INGEST_CHILD_BYTES", raising=False)
     clear_config_cache()
 
 
@@ -1202,6 +2000,22 @@ async def test_an_async_ingest_is_one_parent_split_into_children_by_size(
         assert meta["parent_operation_id"] == parent and by_id[p["operation_id"]]["status"] == "completed"
 
 
+async def test_async_ingest_parents_are_marked_as_parents(api_client, kb, fake_embedder):
+    # Regression (#6929): parents lacked is_parent, so exclude_parents still listed them and get showed no children.
+    parents = []
+    for n in range(3):
+        r = await api_client.post(
+            f"{KB}/{kb}/ingest", json={"items": [{"document_id": f"p{n}", "text": f"note {n}"}], "async": True}
+        )
+        assert r.status_code == 202, r.text
+        parents.append(r.json()["operation_ids"][0])
+    assert (await api_client.get(f"{KB}/{kb}/operations")).json()["total"] == 6  # a parent and a child each
+    listed = (await api_client.get(f"{KB}/{kb}/operations", params={"exclude_parents": "true"})).json()
+    assert listed["total"] == 3 and not {o["id"] for o in listed["operations"]} & set(parents), listed
+    parent = (await api_client.get(f"{KB}/{kb}/operations/{parents[0]}")).json()
+    assert [c["sub_batch_index"] for c in parent["child_operations"]] == [1], parent
+
+
 async def test_a_sync_ingest_is_still_processed_in_one_batch(api_client, kb, fake_embedder, counted, child_bytes):
     counts, payloads = counted
     child_bytes(10)
@@ -1218,11 +2032,11 @@ def memory_budget_mb(monkeypatch):
     from hindsight_api.config import clear_config_cache
 
     def set_budget(n: int) -> None:
-        monkeypatch.setenv("HINDSIGHT_API_KNOWLEDGE_INGEST_MEMORY_BUDGET_MB", str(n))
+        monkeypatch.setenv("HINDSIGHT_API_KB_INGEST_MEMORY_BUDGET_MB", str(n))
         clear_config_cache()
 
     yield set_budget
-    monkeypatch.delenv("HINDSIGHT_API_KNOWLEDGE_INGEST_MEMORY_BUDGET_MB", raising=False)
+    monkeypatch.delenv("HINDSIGHT_API_KB_INGEST_MEMORY_BUDGET_MB", raising=False)
     clear_config_cache()
 
 
@@ -1267,6 +2081,10 @@ async def test_one_document_over_the_memory_budget_goes_in_staged_pieces(
     api_client, memory, kb, fake_embedder, memory_budget_mb, caplog, monkeypatch
 ):
     memory_budget_mb(1)
+    from hindsight_api.knowledge import store as store_module
+
+    # Moved into place a few at a time (one statement once ran past the command timeout): all must arrive.
+    monkeypatch.setattr(store_module, "_MOVE_WINDOW", 3)
     store = get_knowledge_service(memory).store
     pieces: list[int] = []
     real = store.stage_passages
@@ -1333,6 +2151,32 @@ async def test_the_memory_api_refuses_to_delete_a_knowledge_bank(api_client, kb)
     assert (await api_client.get(f"{KB}/{kb}")).status_code == 200
 
 
+async def test_no_memory_bank_route_serves_a_knowledge_bank(api_client, kb, memory, request_context):
+    """Every /v1/default/banks/{bank_id} route is for memory banks only: a knowledge bank id gets a
+    400 pointing at /v1/default/knowledge-banks, whatever the route (one guard covers them all)."""
+    op = uuid.uuid4()
+    for call in (
+        api_client.get(f"/v1/default/banks/{kb}/operations"),
+        api_client.get(f"/v1/default/banks/{kb}/operations/{op}"),
+        api_client.delete(f"/v1/default/banks/{kb}/operations/{op}"),
+        api_client.post(f"/v1/default/banks/{kb}/operations/{op}/retry"),
+        api_client.delete(f"/v1/default/banks/{kb}/operations/{op}/delete"),
+        api_client.get(f"/v1/default/banks/{kb}/stats"),
+        api_client.get(f"/v1/default/banks/{kb}/documents"),
+        api_client.post(f"/v1/default/banks/{kb}/memories/recall", json={"query": "red"}),
+        api_client.put(f"/v1/default/banks/{kb}", json={}),
+    ):
+        r = await call
+        assert r.status_code == 400 and f"/v1/default/knowledge-banks/{kb}" in r.json()["detail"], r.text
+    # A memory bank on the same routes is untouched.
+    mem_bank = f"mem-{uuid.uuid4().hex[:8]}"
+    await memory._ensure_bank_exists(mem_bank, request_context)
+    try:
+        assert (await api_client.get(f"/v1/default/banks/{mem_bank}/operations")).status_code == 200
+    finally:
+        await api_client.delete(f"/v1/default/banks/{mem_bank}")
+
+
 async def test_a_knowledge_bank_cannot_take_a_memory_banks_alias(api_client, fake_embedder):
     memory_bank, alias = f"mem-{uuid.uuid4().hex[:8]}", f"alias-{uuid.uuid4().hex[:8]}"
     assert (await api_client.put(f"/v1/default/banks/{memory_bank}", json={})).is_success
@@ -1371,7 +2215,9 @@ async def test_writes_for_a_replaced_version_leave_the_newer_one_alone(api_clien
     newer = (await store.get_documents(kb, ["d"]))["d"]
     # A batch still working on the first version fails it, or commits its passages, too late.
     await store.set_statuses(kb, [StatusUpdate("d", "failed", "old version broke", storage_key="gone")])
-    stale = KnowledgePassage(index=0, modality="text", text="first red", embedding=[1.0] + [0.0] * (len(_AXES) - 1))
+    stale = KnowledgePassage(
+        index=0, modality="text", text="first red", embedding=[1.0] + [0.0] * (FakeEmbedder.dimension - 1)
+    )
     replaced = await store.replace_passages(kb, [PassageReplacement("d", [stale], storage_key="gone")])
     assert (replaced.stale_media_keys, replaced.skipped_document_ids) == ([], ["d"])
     after = (await store.get_documents(kb, ["d"]))["d"]
@@ -1473,10 +2319,10 @@ async def test_a_file_replaced_while_its_ingest_reads_it_is_skipped_not_retried(
     assert r.status_code == 200, r.text
     old_key = (await store.get_documents(kb, ["d"]))["d"].storage_key
     await store.set_statuses(kb, [StatusUpdate("d", "pending", None, old_key)])  # as if its task were queued
-    real = memory._file_storage.retrieve
+    real = memory._file_storage.retrieve_stream
     replaced = False
 
-    async def retrieve(key: str) -> bytes:
+    async def retrieve_stream(key: str) -> AsyncIterator[bytes]:
         # The newer upload lands between the batch's check and its read, deleting the old file.
         nonlocal replaced
         if key == old_key and not replaced:
@@ -1484,9 +2330,10 @@ async def test_a_file_replaced_while_its_ingest_reads_it_is_skipped_not_retried(
             r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "d", "text": "new red"}]})
             assert r.status_code == 200, r.text
             raise FileNotFoundError(key)
-        return await real(key)
+        async for chunk in real(key):
+            yield chunk
 
-    monkeypatch.setattr(memory._file_storage, "retrieve", retrieve)
+    monkeypatch.setattr(memory._file_storage, "retrieve_stream", retrieve_stream)
     await service.process_batch(kb, [_Work("d", old_key)])  # no error, so no retry
     doc = (await store.get_documents(kb, ["d"]))["d"]
     assert doc.status == "ready" and doc.storage_key != old_key
@@ -1495,10 +2342,11 @@ async def test_a_file_replaced_while_its_ingest_reads_it_is_skipped_not_retried(
     # Gone under the current version, the file cannot come back: the document fails, once.
     await store.set_statuses(kb, [StatusUpdate("d", "pending", None, doc.storage_key)])
 
-    async def gone(key: str) -> bytes:
+    async def gone(key: str) -> AsyncIterator[bytes]:
         raise FileNotFoundError(key)
+        yield b""  # an async generator, as retrieve_stream is
 
-    monkeypatch.setattr(memory._file_storage, "retrieve", gone)
+    monkeypatch.setattr(memory._file_storage, "retrieve_stream", gone)
     with pytest.raises(media.MediaError):  # with retries left, a transient error would leave it pending
         await service.process_batch(kb, [_Work("d", doc.storage_key)], retries_left=True)
     failed = (await store.get_documents(kb, ["d"]))["d"]
@@ -1527,13 +2375,14 @@ async def test_each_hit_gets_its_own_result_and_none_holds_more_than_five_passag
     # Hits at 2 (best), 7, then 5: each is a result of its own with its free neighbours (5 gets 4, as 6 is
     # 7's). A window used to grow to take in a nearby hit and fold into the next: one whole-document result.
     hits = [SearchHit(passages[i], document, 1.0 - n / 10) for n, i in enumerate((2, 7, 5))]
-    items = (await service._within_budget(kb, hits, sum(weight[1:9]))).items
+    nearby = {("f", p.index): p for p in passages}
+    items = service._within_budget(hits, nearby, sum(weight[1:9])).items
     assert [(i.hit.passage.index, i.context_first, i.context_last) for i in items] == [(2, 1, 3), (7, 6, 8), (5, 4, 5)]
     # A hit already inside a better result comes back there, and nothing grows.
-    items = (await service._within_budget(kb, [hits[0], SearchHit(passages[3], document, 0.5)], sum(weight[1:4]))).items
+    items = service._within_budget([hits[0], SearchHit(passages[3], document, 0.5)], nearby, sum(weight[1:4])).items
     assert [(i.hit.passage.index, i.context_first, i.context_last) for i in items] == [(2, 1, 3)]
     # Leftover budget widens a result to five passages at most, however much is left.
-    items = (await service._within_budget(kb, [hits[0]], sum(weight))).items
+    items = service._within_budget([hits[0]], nearby, sum(weight)).items
     assert [(i.context_first, i.context_last) for i in items] == [(0, 4)]
 
 
@@ -1630,9 +2479,13 @@ async def _run_as_worker(memory, poller, child: dict, retry_count: int) -> dict:
 
 
 @pytest.mark.xdist_group("worker_tests")
-async def test_a_rate_limited_embedder_defers_the_batch_instead_of_failing_it(
+async def test_a_rate_limited_embedder_spends_retries_then_fails_the_batch(
     api_client, memory, kb, fake_embedder, counted, monkeypatch
 ):
+    """A 429 the embedder's own retries did not clear is retried like a retain's, within
+    HINDSIGHT_API_WORKER_MAX_RETRIES, then fails. It used to be deferred with no cap, so a quota that
+    never clears (a monthly spend cap) re-embedded the batch every few minutes forever (#7043)."""
+    from hindsight_api.config import get_config
     from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
     from hindsight_api.worker import WorkerPoller
 
@@ -1642,9 +2495,10 @@ async def test_a_rate_limited_embedder_defers_the_batch_instead_of_failing_it(
     assert r.status_code == 202, r.text
     child = payloads[0]
     service = get_knowledge_service(memory)
+    ids = [i["document_id"] for i in items]
     # Run the child again as the worker would, its documents back to pending, against an embedder that
     # keeps answering 429 after its own retries.
-    await service.store.set_statuses(kb, [StatusUpdate(i["document_id"], "pending") for i in items])
+    await service.store.set_statuses(kb, [StatusUpdate(i, "pending") for i in ids])
 
     async def busy(_items):
         raise UpstreamHTTPError(429, "Too Many Requests", {}, "http://gateway/v1/embeddings")
@@ -1655,22 +2509,15 @@ async def test_a_rate_limited_embedder_defers_the_batch_instead_of_failing_it(
     async def attempt(retry_count: int) -> dict:
         return await _run_as_worker(memory, poller, child, retry_count)
 
-    # On its last retry, too: a rate limit is "not now", not a failure, so nothing is used up or lost.
-    row = await attempt(retry_count=3)
-    assert row["status"] == "pending" and (row["retry_count"] or 0) == 0, row
-    assert row["result_metadata"]["rate_limit_defers"] == 1
-    assert {d.status for d in (await service.store.get_documents(kb, [i["document_id"] for i in items])).values()} == {
-        "pending"
-    }
-    assert (await attempt(retry_count=0))["result_metadata"]["rate_limit_defers"] == 2  # counted, and backing off
-
-    # Anything else still uses up a retry, as before.
-    async def broken(_items):
-        raise UpstreamHTTPError(500, "Internal Server Error", {}, "http://gateway/v1/embeddings")
-
-    monkeypatch.setattr(fake_embedder, "embed_documents", broken)
+    # With retries left it is retried, and its documents stay on their way.
     row = await attempt(retry_count=0)
     assert row["status"] == "pending" and row["retry_count"] == 1, row
+    assert {d.status for d in (await service.store.get_documents(kb, ids)).values()} == {"pending"}
+
+    # On its last retry it fails, and so do its documents: nothing is left pending for good.
+    row = await attempt(retry_count=get_config().worker_max_retries)
+    assert row["status"] == "failed", row
+    assert {d.status for d in (await service.store.get_documents(kb, ids)).values()} == {"failed"}
 
 
 async def test_a_store_shedding_an_upload_answers_503_with_retry_after(api_client, memory, kb, monkeypatch):
@@ -1755,6 +2602,53 @@ async def test_media_hits_cost_a_fixed_amount_of_the_budget(api_client, kb):
     hits = await _search(api_client, kb, query="red", max_tokens=2 * MEDIA_HIT_TOKENS)
     assert len(hits) == 2
     assert len(await _search(api_client, kb, query="red", max_tokens=3 * MEDIA_HIT_TOKENS)) == 3
+
+
+async def test_a_small_bank_finds_its_passages_next_to_a_big_one(api_client, memory, kb, monkeypatch):
+    """A small bank's search walks its own vectors, not a big bank's (#6607).
+
+    With one HNSW index shared by every bank, a generic plan (statistics taken while one big bank
+    filled the table) scanned it filtered to the small bank and, among thousands of equal vectors,
+    found none of its passages. Every acquire here forces generic plans, the worst case: the
+    per-bank index cannot serve one, so the small bank is scanned exactly.
+    """
+    from contextlib import asynccontextmanager
+
+    from hindsight_api.engine.db_utils import acquire_with_retry
+    from hindsight_api.knowledge import store as store_module
+
+    big = f"kb-big-{uuid.uuid4().hex[:8]}"
+    assert (await api_client.post(KB, json={"bank_id": big})).status_code == 200
+    try:
+        async with acquire_with_retry(await memory._get_backend()) as conn:
+            await conn.execute(
+                "INSERT INTO kb_documents (bank_id, document_id, content_type, media_type, content_hash, "
+                "passage_count) VALUES ($1, 'd', 'text/plain', 'text', 'h', 3000)",
+                big,
+            )
+            await conn.execute(
+                "INSERT INTO kb_passages (bank_id, document_id, idx, modality, embedding) "
+                "SELECT $1, 'd', i, 'text', $2::vector FROM generate_series(1, 3000) i",
+                big,
+                str(FakeEmbedder._norm(FakeEmbedder._text(" ".join(_AXES)))),  # one of each axis
+            )
+            await conn.execute("ANALYZE kb_passages")
+        for n, color in enumerate(((255, 0, 0), (0, 0, 255), (0, 255, 0))):
+            await _upload(api_client, kb, [(f"swatch{n}.png", _png(color), "image/png")], [{"document_id": f"s{n}"}])
+
+        real_acquire = store_module.acquire_with_retry
+
+        @asynccontextmanager
+        async def generic_plans(pool):
+            async with real_acquire(pool) as conn:
+                await conn.execute("SET plan_cache_mode = force_generic_plan")
+                yield conn
+
+        monkeypatch.setattr(store_module, "acquire_with_retry", generic_plans)
+        hits = await _search(api_client, kb, query="red", max_tokens=1_000_000)
+        assert {h["document_id"] for h in hits} == {"s0", "s1", "s2"}
+    finally:
+        await api_client.delete(f"{KB}/{big}")
 
 
 async def test_the_search_budget_sets_how_deep_it_ranks(api_client, kb):
@@ -1869,6 +2763,10 @@ def test_a_heading_waits_for_its_content_instead_of_standing_alone():
 
 
 async def test_a_traced_search_explains_every_rank_and_what_the_budget_kept(api_client, kb):
+    # Sized for 256-token passages (this test is about how passages combine, not their size).
+    assert (
+        await api_client.patch(f"{KB}/{kb}/config", json={"updates": {"text_passage_tokens": 256}})
+    ).status_code == 200
     paragraphs = [
         f"Paragraph {i}: " + ("the invoice is in the box " if i == 4 else "this is the filler of it ") * 30
         for i in range(10)
@@ -1889,6 +2787,9 @@ async def test_a_traced_search_explains_every_rank_and_what_the_budget_kept(api_
     hits = trace["hits"]
     assert [h["rank"] for h in hits] == list(range(1, len(hits) + 1))
     assert [h["score"] for h in hits] == sorted((h["score"] for h in hits), reverse=True)
+    # The filler paragraphs score the same: they come in passage order, not the database's (#6697).
+    ties = [(a["index"], b["index"]) for a, b in zip(hits, hits[1:]) if a["score"] == b["score"]]
+    assert ties and all(a < b for a, b in ties)
     top = hits[0]
     assert top["index"] == 4 and top["keyword"] > 0 and "keyword" in top["found_by"] and top["result_rank"] == 1
     # Its neighbours came back inside its text, so they are merged into it, not results of their own.
@@ -1932,3 +2833,481 @@ async def test_a_bank_delete_does_not_wait_forever_on_held_documents(api_client,
     monkeypatch.setattr(service_mod, "DELETE_WAIT_SECONDS", 0)
     assert (await api_client.delete(f"{KB}/{kb}")).status_code == 200
     assert (await api_client.get(f"{KB}/{kb}")).status_code == 404
+
+
+async def test_reflect_searches_linked_banks_at_the_servers_budget(
+    api_client, memory, kb, request_context, monkeypatch
+):
+    from hindsight_api.config import _parse_reflect_kb_search_budget, clear_config_cache
+    from hindsight_api.engine.reflect.tools import tool_recall
+
+    await _upload(api_client, kb, [("keys.png", _png((255, 0, 0)), "image/png")])
+    mem_bank = await _linked_memory_bank(api_client, kb)
+    service = get_knowledge_service(memory)
+    budgets: list[str] = []
+    search = service.search
+
+    async def spy(bank_id, request, request_context, trace=None):
+        budgets.append(request.budget)
+        return await search(bank_id, request, request_context, trace)
+
+    monkeypatch.setattr(service, "search", spy)
+    await tool_recall(memory, mem_bank, "red", request_context, include_documents=True)
+    monkeypatch.setenv("HINDSIGHT_API_REFLECT_KB_SEARCH_BUDGET", "high")
+    clear_config_cache()
+    await tool_recall(memory, mem_bank, "red", request_context, include_documents=True)
+    monkeypatch.delenv("HINDSIGHT_API_REFLECT_KB_SEARCH_BUDGET")
+    clear_config_cache()
+
+    assert budgets == ["mid", "high"]
+    with pytest.raises(ValueError, match="REFLECT_KB_SEARCH_BUDGET"):
+        _parse_reflect_kb_search_budget("deep")
+    await memory.delete_bank(mem_bank, request_context=request_context)
+
+
+async def test_re_ingesting_with_reordered_tags_is_unchanged(api_client, kb):
+    """#6591: the same tags in another order are not a change, so nothing is re-indexed."""
+    r = await api_client.post(
+        f"{KB}/{kb}/ingest", json={"items": [{"document_id": "a", "text": "red", "tags": ["x", "y"]}]}
+    )
+    assert r.status_code == 200, r.text
+    r = await api_client.post(
+        f"{KB}/{kb}/ingest", json={"items": [{"document_id": "a", "text": "red", "tags": ["y", "x"]}]}
+    )
+    assert r.json()["unchanged_document_ids"] == ["a"]
+
+
+async def test_each_bank_has_its_own_vector_index_that_its_search_uses(api_client, memory, kb, fake_embedder):
+    """A bank's search walks only its own vectors, not every bank's (one shared index returned short
+    once other banks' vectors crowded out the filtered ones)."""
+    from hindsight_api.engine.db_utils import acquire_with_retry
+    from hindsight_api.engine.schema import fq_table
+
+    other = f"kb-{uuid.uuid4().hex[:8]}"
+    assert (await api_client.post(KB, json={"bank_id": other})).status_code == 200
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "a", "text": "red key"}]})
+    assert r.status_code == 200, r.text
+
+    # The catalog, directly: which indexes exist is a storage fact no API reports.
+    async def indexes(bank_id: str) -> list[str]:
+        async with acquire_with_retry(await memory._get_backend()) as conn:
+            rows = await conn.fetch(
+                "SELECT indexname FROM pg_indexes WHERE tablename IN ('kb_passages', 'kb_passage_vectors') "
+                "AND indexdef LIKE '%hnsw%' AND indexdef LIKE $1",
+                f"%bank_id = '{bank_id}'%",
+            )
+            return sorted(r["indexname"] for r in rows)
+
+    names = await indexes(kb)
+    assert len(names) == 2 and len(await indexes(other)) == 2 and set(names).isdisjoint(await indexes(other))
+
+    async with acquire_with_retry(await memory._get_backend()) as conn, conn.transaction():
+        # A one-row bank is cheaper by its B-tree and a sort; with both off only a usable vector index is left.
+        await conn.execute("SET LOCAL enable_seqscan = off")
+        await conn.execute("SET LOCAL enable_sort = off")
+        vector = str(fake_embedder._norm([1.0] * fake_embedder.dimension))
+        plan = "\n".join(
+            r[0]
+            for r in await conn.fetch(
+                f"EXPLAIN SELECT idx FROM {fq_table('kb_passages')} x WHERE x.bank_id = $2 "
+                "ORDER BY x.embedding <=> $1::vector LIMIT 10",
+                vector,
+                kb,
+            )
+        )
+    assert any(n in plan for n in names), plan
+
+    assert (await api_client.delete(f"{KB}/{kb}")).status_code == 200
+    assert await indexes(kb) == [] and len(await indexes(other)) == 2
+    await api_client.delete(f"{KB}/{other}")
+
+
+def test_overlapping_ranges_around_hits_are_read_once():
+    from hindsight_api.knowledge.store import _merged_ranges
+
+    spans = [("b", 0, 2), ("a", 5, 9), ("a", 0, 4), ("a", 12, 14), ("a", 8, 11)]
+    # Touching (0-4, 5-9) and overlapping (5-9, 8-11) spans of one document join; another document's never do.
+    assert _merged_ranges(spans) == [("a", 0, 14), ("b", 0, 2)]
+    assert _merged_ranges([("a", 0, 2), ("a", 4, 6)]) == [("a", 0, 2), ("a", 4, 6)]
+
+
+def test_a_size_limit_per_media_type_is_read_from_the_server_setting():
+    from hindsight_api.config import _parse_kb_size_limits
+
+    assert _parse_kb_size_limits(" video=2000, image=50 ") == {"video": 2000, "image": 50}
+    assert _parse_kb_size_limits(None) == {}
+    for bad in ("pictures=5", "video=lots", "video=0", "video"):
+        with pytest.raises(ValueError, match="MAX_FILE_MB_BY_MEDIA_TYPE"):
+            _parse_kb_size_limits(bad)
+
+
+async def test_a_document_with_more_passages_than_one_insert_holds_is_stored_whole(api_client, kb, monkeypatch):
+    # Passages go in in chunks: one insert of a big table's thousands ran past the command timeout.
+    from hindsight_api.knowledge import store
+
+    monkeypatch.setattr(store, "_INSERT_CHUNK", 3)
+    r = await api_client.patch(f"{KB}/{kb}/config", json={"updates": {"text_passage_tokens": 32}})
+    assert r.status_code == 200, r.text
+    text = "\n\n".join(f"Section {n}. " + ("Unrelated filler words. " * 20) for n in range(8))
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "manual", "text": text}]})
+    assert r.status_code == 200, r.text
+    detail = (await api_client.get(f"{KB}/{kb}/documents/manual")).json()
+    assert detail["passage_count"] > 3 and len(detail["passages"]) == detail["passage_count"]
+    assert [p["index"] for p in detail["passages"]] == list(range(detail["passage_count"]))
+
+
+def test_an_office_converter_that_dies_fails_its_file_and_the_next_gets_a_new_one(monkeypatch):
+    # The converter runs in a worker process: killed for its memory on one huge spreadsheet, and again when
+    # the file is retried alone, it fails that file for good and the next file starts a fresh worker.
+    from concurrent.futures import Future
+    from concurrent.futures.process import BrokenProcessPool
+
+    class DeadPool:
+        def submit(self, *args):
+            future: Future = Future()
+            future.set_exception(BrokenProcessPool("killed"))
+            return future
+
+    def dies_again(*args):
+        raise BrokenProcessPool("killed again")
+
+    monkeypatch.setattr(media, "_OFFICE_POOL", DeadPool())
+    monkeypatch.setattr(media, "_alone", dies_again)
+    with pytest.raises(media.MediaError, match="converter died"):
+        media.read_text(b"PK", "huge.xlsx")
+    assert media._OFFICE_POOL is None
+
+
+def test_a_table_of_all_caps_rows_is_cut_into_passages_of_their_size():
+    # Each "| AARON | GA |" row reads as a heading; a run of headings waiting for content grew into one
+    # passage of 399k tokens (a Govdocs1 spreadsheet), which the embedder refused.
+    from hindsight_api.engine.token_encoding import count_tokens
+    from hindsight_api.knowledge.text_passages import split_into_passages
+
+    rows = "\n".join(f"| TOWN{n:05d} | GA |" for n in range(3000))
+    passages = split_into_passages(rows, passage_size=64)
+    assert len(passages) > 1 and max(count_tokens(p) for p in passages) <= 64
+    assert "\n".join(passages) == rows  # exact slices, in order, nothing lost
+
+
+def test_a_page_whose_first_body_is_empty_is_read_for_its_text():
+    # A Govdocs1 export opens <body> twice, the first time still inside <head>: the parser keeps that empty
+    # body, markitdown converts <body> only, and a page of 1,500 words failed "nothing to search".
+    page = (
+        b'<html><head><title>CBP Today</title><style>p { color: red }</style><body topmargin="0"></head>'
+        b"<body><p>Unified to secure the borders.</p><script>var x = 1;</script></body></html>"
+    )
+    text = media.read_text(page, "page.html")
+    assert "Unified to secure the borders." in text and "color" not in text and "var x" not in text
+
+
+def test_a_pdf_that_crashes_the_renderer_fails_alone_and_the_next_renders():
+    # pdfium aborts the process on some files (a JPEG 2000 image: SIGTRAP), which took the API down with it;
+    # it runs in a worker now, so a crash fails that file and the next PDF gets a fresh worker.
+    import os
+
+    with pytest.raises(media.MediaError, match="renderer crashed"):
+        media._in_pdf_worker(os.abort)
+    assert [d.page for d in media.split_pdf(_pdf((255, 0, 0), (0, 0, 255)), page_pixels=128, max_pages=10)] == [1, 2]
+
+
+def test_a_page_with_no_sentence_ends_is_embedded_in_pieces_the_model_reads():
+    # pdf.js's perf_text_labels.pdf is thousands of labels with no full stop: one "sentence" of 14k tokens,
+    # which the embedder refused (EmbeddingGemma 2 reads 8,192).
+    from hindsight_api.engine.token_encoding import count_tokens
+
+    labels = " ".join(f"label{n}" for n in range(5000))
+    pieces = media.sentences(labels)
+    assert len(pieces) > 1 and max(count_tokens(p) for p in pieces) <= media._MAX_SENTENCE_TOKENS
+    assert " ".join(pieces) == labels
+    assert media.sentences("A short sentence of more than eight words here. And another one.") == [
+        "A short sentence of more than eight words here. And another one."
+    ]
+
+
+def test_a_pdf_rendering_beside_one_that_crashes_the_renderer_still_succeeds():
+    # A crash breaks every call in flight on the worker pool: the innocent one is retried alone.
+    import os
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    media._in_pdf_worker(time.sleep, 0)  # the pool is up before the race
+    with ThreadPoolExecutor(2) as threads:
+        innocent = threads.submit(media._in_pdf_worker, time.sleep, 2)
+        time.sleep(0.5)
+        crash = threads.submit(media._in_pdf_worker, os.abort)
+        with pytest.raises(media.MediaError, match="renderer crashed"):
+            crash.result()
+        assert innocent.result() is None
+
+
+def test_a_pdf_that_renders_forever_fails_in_time_and_the_next_renders(monkeypatch):
+    # pdf.js's tiling-pattern-tiny-steps*.pdf held both PDF workers at 100% CPU for over 10 minutes, and every
+    # PDF waited behind them: a call past the limit fails its file, and its worker is killed.
+    import time
+
+    monkeypatch.setattr(media, "_PDF_CALL_TIMEOUT", 1.0)
+    started = time.monotonic()
+    with pytest.raises(media.MediaError, match="took over 1s"):
+        media._in_pdf_worker(time.sleep, 30)
+    assert time.monotonic() - started < 20
+    assert [d.page for d in media.split_pdf(_pdf((255, 0, 0)), page_pixels=128, max_pages=10)] == [1]
+
+
+def _docx(parts: dict[str, str]) -> bytes:
+    """A Word file of ``parts``, each a part's root element with ``W`` where its namespace goes."""
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, xml in parts.items():
+            z.writestr(
+                name, xml.replace("W", 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"', 1)
+            )
+    return buf.getvalue()
+
+
+def test_a_word_file_markitdown_cannot_read_is_read_from_its_xml():
+    # POI's deep-table-cell.docx nests a table 15,000 deep: markitdown hit its recursion limit, and 15,000 words
+    # failed "unreadable .docx file". Its text runs are read straight from the XML instead.
+    depth = 3000
+    nested = "".join("<w:tbl><w:tr><w:tc>" for _ in range(depth))
+    nested += "<w:p><w:r><w:t>the innermost cell</w:t></w:r></w:p>"
+    nested += "".join("</w:tc></w:tr></w:tbl>" for _ in range(depth))
+    body = f"<w:document W><w:body><w:p><w:r><w:t>Deep tables</w:t></w:r></w:p>{nested}</w:body></w:document>"
+    text = media._convert_office(_docx({"word/document.xml": body}), ".docx")
+    assert "Deep tables" in text and "the innermost cell" in text
+
+
+def test_a_word_file_whose_text_is_all_in_its_header_is_read():
+    # markitdown reads a Word body only: POI's Headers.docx came out empty and failed "nothing to search".
+    data = _docx(
+        {
+            "word/document.xml": "<w:document W><w:body><w:p/></w:body></w:document>",
+            "word/header1.xml": "<w:hdr W><w:p><w:r><w:t>Quarterly results</w:t></w:r></w:p></w:hdr>",
+        }
+    )
+    assert "Quarterly results" in media._convert_office(data, ".docx")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the worker's address-space cap is Linux only")
+def test_a_worker_that_wants_more_memory_than_a_file_may_use_fails_alone(monkeypatch):
+    # POI's 51535.xls (42 KB, 65,536 x 256 cells) grew a converter until the container ran out of memory, and on
+    # Kubernetes that kills the server with it. The worker's address space is capped: it fails, the server stays.
+    monkeypatch.setattr(media, "_worker_address_space", lambda: 2 << 30)
+    with media._PDF_POOL_LOCK:
+        if media._PDF_POOL is not None:
+            media._kill(media._PDF_POOL)
+        media._PDF_POOL = None  # a worker of the new cap
+    with pytest.raises(MemoryError):
+        media._in_pdf_worker(bytearray, 2 << 30)
+    assert [d.page for d in media.split_pdf(_pdf((255, 0, 0)), page_pixels=128, max_pages=10)] == [1]
+
+
+def test_the_worker_memory_cap_follows_the_machine_unless_set(monkeypatch):
+    import types
+
+    monkeypatch.setattr(media, "_memory_limit", lambda: 8 << 30)
+    monkeypatch.setattr("hindsight_api.config.get_config", lambda: types.SimpleNamespace(kb_worker_memory_mb=0))
+    assert media._worker_address_space() == 5 << 30  # half of 8 GB, plus a worker's own 1 GB at rest
+    monkeypatch.setattr("hindsight_api.config.get_config", lambda: types.SimpleNamespace(kb_worker_memory_mb=3000))
+    assert media._worker_address_space() == 3000 << 20
+
+
+def test_an_office_file_queued_behind_one_that_kills_the_converter_still_converts():
+    # The cluster sweep's 51535.xls ran the container out of memory and the kernel killed the converter: a 9 KB
+    # spreadsheet waiting behind it failed too. A call the dead worker broke is retried alone.
+    import os
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    data = _docx({"word/document.xml": "<w:document W><w:body><w:p><w:r><w:t>Queued text</w:t></w:r></w:p></w:body></w:document>"})  # fmt: skip
+    assert "Queued text" in media._office_text(data, ".docx")  # the shared worker is up
+    pool = media._OFFICE_POOL
+    assert pool is not None
+    pool.submit(time.sleep, 1)  # holds the worker while the next two queue
+    pool.submit(os.abort)  # the worker dies before it reaches the file queued behind
+    with ThreadPoolExecutor(1) as threads:
+        queued = threads.submit(media._office_text, data, ".docx")
+        assert "Queued text" in queued.result(timeout=120)
+
+
+def test_the_memory_guard_kills_the_biggest_worker_only_past_its_share(monkeypatch):
+    # On Kubernetes a container out of memory has every process killed, the server too (memory.oom.group):
+    # the server kills its own biggest worker first.
+    killed: list[int] = []
+    monkeypatch.setattr(media.os, "kill", lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(media, "_worker_rss", lambda: {101: 1 << 30, 202: 4 << 30, 303: 2 << 30})
+    monkeypatch.setattr(media, "_container_used", lambda: 6 << 30)
+    assert media._guard_once(8 << 30) is None and killed == []  # 75% of 8 GB: under the share
+    monkeypatch.setattr(media, "_container_used", lambda: 7 << 30)
+    assert media._guard_once(8 << 30) == 202 and killed == [202]  # 87.5%: the biggest goes
+    monkeypatch.setattr(media, "_worker_rss", dict)
+    assert media._guard_once(8 << 30) is None  # nothing of ours to kill: the guard leaves the rest alone
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the guard reads /proc")
+def test_the_memory_guard_finds_the_workers_and_only_them():
+    import os
+    import time
+
+    media._in_pdf_worker(time.sleep, 0)  # a PDF worker is up
+    workers = media._worker_rss()
+    assert workers and all(rss > 10 << 20 for rss in workers.values())
+    assert os.getpid() not in workers
+
+
+def test_office_files_convert_one_at_a_time(monkeypatch):
+    # Two big spreadsheets side by side do not fit where one does: the memory guard killed both (000032.xls and
+    # the runaway 51535.xls). Conversions, retries included, take turns.
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    running, most = 0, 0
+    guard = threading.Lock()
+
+    def convert(data, ext):
+        nonlocal running, most
+        with guard:
+            running += 1
+            most = max(most, running)
+        time.sleep(0.05)
+        with guard:
+            running -= 1
+        return "text"
+
+    monkeypatch.setattr(media, "_office_text_now", convert)
+    with ThreadPoolExecutor(4) as threads:
+        assert list(threads.map(lambda _: media._office_text(b"", ".docx"), range(4))) == ["text"] * 4
+    assert most == 1
+
+
+def test_a_worker_converts_every_office_file_with_one_converter():
+    # One MarkItDown per file grew the worker by 90 MB a file (its own file-type model each time), until every
+    # conversion past the memory cap failed: 71 of the cluster sweep's Office files.
+    data = _docx({"word/document.xml": "<w:document W><w:body><w:p><w:r><w:t>Same converter</w:t></w:r></w:p></w:body></w:document>"})  # fmt: skip
+    assert media._markitdown() is media._markitdown()
+    assert all("Same converter" in media._convert_office(data, ".docx") for _ in range(3))
+
+
+class _FakeSheet:
+    """A legacy .xls sheet as xlrd gives it: its declared size, and its rows."""
+
+    def __init__(self, name: str, rows: list[list[object]], nrows: int, ncols: int) -> None:
+        self.name, self._rows, self.nrows, self.ncols = name, rows, nrows, ncols
+
+    def row_values(self, row: int) -> list[object]:
+        return self._rows[row] if row < len(self._rows) else [""] * self.ncols
+
+
+def test_a_spreadsheet_declaring_millions_of_cells_is_read_cell_by_cell(monkeypatch):
+    # POI's 42 KB 51535.xls declares 65,536 x 256 cells and holds two: markitdown built a table of all 16.7M and ran
+    # a worker out of 5 GB. Past _MARKITDOWN_MAX_CELLS the non-empty cells are read row by row instead.
+    sheet = _FakeSheet("Sheet1", [["Top Left Cell", "", "Top Right Cell"]], nrows=65_536, ncols=256)
+    monkeypatch.setattr(media, "_xls_sheets", lambda data: iter([sheet]))
+    monkeypatch.setattr(media, "_markitdown", lambda: pytest.fail("markitdown read a sheet of 16.7M cells"))
+    assert media._convert_office(b"", ".xls") == "## Sheet1\n| Top Left Cell | Top Right Cell |"
+
+
+def test_a_small_spreadsheet_keeps_markitdowns_table_and_falls_back_when_it_fails(monkeypatch):
+    import types
+
+    sheet = _FakeSheet("Budget", [["Rent", 1200.0]], nrows=1, ncols=2)
+    monkeypatch.setattr(media, "_xls_sheets", lambda data: iter([sheet]))
+    table = types.SimpleNamespace(convert_stream=lambda *a, **k: types.SimpleNamespace(text_content="| Rent | 1200 |"))
+    monkeypatch.setattr(media, "_markitdown", lambda: table)
+    assert media._convert_office(b"", ".xls") == "| Rent | 1200 |"  # under the limit: as markitdown writes it
+
+    def fails(*a, **k):
+        raise MemoryError
+
+    monkeypatch.setattr(media, "_markitdown", lambda: types.SimpleNamespace(convert_stream=fails))
+    assert media._convert_office(b"", ".xls") == "## Budget\n| Rent | 1200.0 |"
+
+
+def test_a_cut_off_video_is_not_refused_for_the_length_its_header_claims():
+    # FATE's 1242-small.mkv is 100 KB of a file whose header declares 22 minutes of 1280x718, and it cannot seek.
+    # Counted as decoded from its start for every window, it was refused as 7.2 h of work; its few real frames
+    # take a second. Before decoding, each window counts its own span; the meter counts what is really decoded.
+    cut_off = media.MediaInfo(duration=22 * 60, has_video=True, has_audio=True, width=1280, height=718, fps=24, seekable=False)  # fmt: skip
+    media._check_video_work(cut_off, media.windows(cut_off.duration, 30, 5), 7200)
+    # Long enough on its own spans, it is still refused, with the advice for a file without an index.
+    long = replace(cut_off, duration=4 * 3600, width=3840, height=2160, fps=60)
+    with pytest.raises(media.MediaWorkError, match="no seek index"):
+        media._check_video_work(long, media.windows(long.duration, 30, 5), 7200)
+
+
+def test_a_video_whose_codec_pyav_does_not_know_is_probed(monkeypatch):
+    # FATE's uncv-rgb24.mp4: no codec context. Reading its width raised an AttributeError, which the worker took
+    # for a transient error and retried for three minutes; the file now fails at once, "no decodable video".
+    import contextlib
+    import types
+
+    stream = types.SimpleNamespace(codec_context=None, average_rate=None, guessed_rate=None)
+    container = types.SimpleNamespace(
+        duration=3_000_000,
+        streams=types.SimpleNamespace(video=[stream], audio=[], __iter__=None),
+        seek=lambda *a, **k: None,
+        demux=lambda **k: iter(()),
+    )
+    monkeypatch.setattr(media, "_open", lambda data: contextlib.nullcontext(container))
+    info = media.probe(b"")
+    assert (info.width, info.height, info.fps, info.has_video) == (0, 0, 0.0, True)
+
+
+async def test_pdf_calls_queued_when_the_pool_is_killed_are_retried_not_cancelled(monkeypatch):
+    # On the cluster, three PDFs hit the render limit at once and the pool was killed with the calls queued
+    # behind them cancelled: the cancellation reached each queued ingest as asyncio's CancelledError, so its
+    # task ended without a status and the documents (pdf.js's tracemonkey.pdf among them) stayed "processing".
+    import asyncio
+    import time
+
+    monkeypatch.setattr(media, "_PDF_CALL_TIMEOUT", 2.0)
+    with media._PDF_POOL_LOCK:
+        if media._PDF_POOL is not None:
+            media._kill(media._PDF_POOL)
+        media._PDF_POOL = None
+
+    async def call(seconds: float) -> str:
+        try:
+            await asyncio.to_thread(media._in_pdf_worker, time.sleep, seconds)
+            return "done"
+        except media.MediaError:
+            return "too slow"
+
+    hogs = [asyncio.create_task(call(30)) for _ in range(2)]
+    await asyncio.sleep(0.5)  # the hogs hold both workers
+    queued = [asyncio.create_task(call(0.2)) for _ in range(4)]
+    assert await asyncio.gather(*hogs) == ["too slow", "too slow"]
+    assert await asyncio.gather(*queued) == ["done"] * 4
+
+
+def test_every_memory_bank_route_carries_the_knowledge_bank_guard(memory):
+    """The refusal above lives in the route class, so a route built any other way (an included
+    router, say) would serve a knowledge bank again without anyone noticing."""
+    from hindsight_api.api.http import create_app
+    from hindsight_api.api.unknown_params import MEMORY_BANK_PATH, UnknownParamsRoute
+
+    routes = [r for r in create_app(memory, initialize_memory=False).routes if hasattr(r, "path_format")]
+    bank_routes = [r for r in routes if r.path_format.startswith(MEMORY_BANK_PATH)]
+    assert len(bank_routes) > 100
+    assert [r.path_format for r in bank_routes if not isinstance(r, UnknownParamsRoute)] == []
+
+
+def test_audio_whose_tag_is_not_utf8_is_probed_and_split():
+    # Issue #6921: PyAV 18 raised UnicodeDecodeError on a tag that is not UTF-8 unless told to replace its bytes;
+    # PyAV 19 (what pip installs on Python 3.12+) dropped that argument, so every audio/video ingest died with a
+    # TypeError. A one-second WAV whose title is latin-1 ("café") opens on both.
+    import struct
+
+    pcm = b"\x00\x00" * 8000
+    title = b"caf\xe9\x00\x00"  # even length: a RIFF chunk is padded to two bytes
+    tag = b"LIST" + struct.pack("<I", 12 + len(title)) + b"INFO" + b"INAM" + struct.pack("<I", len(title)) + title
+    fmt = b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 16000, 2, 16)
+    body = b"WAVE" + fmt + tag + b"data" + struct.pack("<I", len(pcm)) + pcm
+    wav = b"RIFF" + struct.pack("<I", len(body)) + body
+
+    assert media.probe(wav).duration == pytest.approx(1.0)
+    assert len(list(media.split_media(wav, "audio", window_seconds=30, overlap_seconds=5, max_seconds=60))) == 1

@@ -581,6 +581,53 @@ class TestWorkerPoller:
         assert run.task_id == my_claims[0].operation_id and run.queued_at == my_claims[0].queued_at
 
     @pytest.mark.asyncio
+    async def test_claimed_task_takes_its_bank_and_operation_from_the_row(self, pool, backend, clean_operations):
+        """The job runs for the bank, operation and schema its row was claimed from.
+
+        The row is the one source of truth; the payload only carries the task's arguments.
+        """
+        from hindsight_api.worker import WorkerPoller
+        from hindsight_api.worker.poller import ClaimedTask
+
+        bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+        await _ensure_bank(pool, bank_id)
+        op_id = uuid.uuid4()
+        payload = {
+            "type": "test_task",
+            "bank_id": "some-other-bank",
+            "operation_id": str(uuid.uuid4()),
+            "_schema": "some_other_schema",
+        }
+        await pool.execute(
+            """
+            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, task_payload)
+            VALUES ($1, $2, 'test', 'pending', $3::jsonb)
+            """,
+            op_id,
+            bank_id,
+            json.dumps(payload),
+        )
+
+        executed: list[dict] = []
+
+        async def executor(task_dict):
+            executed.append(dict(task_dict))
+
+        poller = WorkerPoller(backend=backend, worker_id="test-worker-row", executor=executor)
+        claimed = [c for c in await poller.claim_batch() if c.operation_id == str(op_id)]
+        assert len(claimed) == 1
+        assert claimed[0].task_dict["bank_id"] == bank_id
+        assert claimed[0].task_dict["operation_id"] == str(op_id)
+
+        # A task claimed from the default schema (None) runs without the payload's schema.
+        await poller._execute_task_inner(
+            ClaimedTask(operation_id=str(op_id), task_dict=claimed[0].task_dict, schema=None)
+        )
+        assert len(executed) == 1
+        assert "_schema" not in executed[0]
+        assert executed[0]["bank_id"] == bank_id
+
+    @pytest.mark.asyncio
     async def test_claim_batch_cannot_see_rows_outside_this_files_schema(self, pool, clean_operations):
         """Rows in ``public`` are invisible here, so they can never crowd out our claims (#3963).
 
@@ -2433,12 +2480,15 @@ class TestTaskReleaseOnStop:
         assert row["status"] == "pending", "shutdown must not strand a row it cancelled"
         assert row["worker_id"] is None
         assert row["claimed_at"] is None
-        assert row["retry_count"] == 1, "an interrupted run counts against the retry budget"
+        assert row["retry_count"] == 0, "a signalled stop is not a task failure and spends no retry (#7060)"
 
-    @pytest.mark.asyncio
-    async def test_shutdown_fails_operation_over_retry_budget(self, pool, backend, clean_operations):
-        """A row already at the retry limit is failed, not handed back forever."""
-        from hindsight_api.worker import WorkerPoller
+    async def _stop_at_retry_count(self, pool, backend, *, retry_count: int, self_exit: bool, monkeypatch):
+        """Run one blocking task at `retry_count`, stop the worker, return the row.
+
+        `self_exit` stops it the way a terminal write that never landed does
+        (`_exit_process`); otherwise it is an ordinary signalled stop.
+        """
+        from hindsight_api.worker import WorkerPoller, poller as poller_module
 
         bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
         await _ensure_bank(pool, bank_id)
@@ -2453,17 +2503,42 @@ class TestTaskReleaseOnStop:
 
         poller = WorkerPoller(backend=backend, worker_id="release-worker", executor=blocking_executor, max_retries=2)
         task = await self._claim_ours(poller, op_id)
-        await pool.execute("UPDATE async_operations SET retry_count = 2 WHERE operation_id = $1", op_id)
+        await pool.execute("UPDATE async_operations SET retry_count = $2 WHERE operation_id = $1", op_id, retry_count)
 
         await poller.execute_task(task)
         await asyncio.wait_for(started.wait(), timeout=5)
 
+        if self_exit:
+            monkeypatch.setattr(poller_module.os, "kill", lambda *_args: None)  # don't SIGTERM the test run
+            poller._exit_process()
         await poller.shutdown_graceful(timeout=0.1)
 
-        row = await pool.fetchrow(
-            "SELECT status, worker_id, error_message FROM async_operations WHERE operation_id = $1",
+        return await pool.fetchrow(
+            "SELECT status, worker_id, retry_count, error_message FROM async_operations WHERE operation_id = $1",
             op_id,
         )
+
+    @pytest.mark.asyncio
+    async def test_signalled_stop_hands_back_operation_at_retry_budget(
+        self, pool, backend, clean_operations, monkeypatch
+    ):
+        """An ordinary restart never fails work, even a row already at the retry limit (#7060)."""
+        row = await self._stop_at_retry_count(pool, backend, retry_count=2, self_exit=False, monkeypatch=monkeypatch)
+        assert row["status"] == "pending", "a restart must not fail an operation that never failed"
+        assert row["worker_id"] is None
+        assert row["retry_count"] == 2, "a signalled stop spends no retry"
+
+    @pytest.mark.asyncio
+    async def test_self_exit_counts_against_retry_budget(self, pool, backend, clean_operations, monkeypatch):
+        """A worker that stops itself over a task still charges it, as a crash would."""
+        row = await self._stop_at_retry_count(pool, backend, retry_count=0, self_exit=True, monkeypatch=monkeypatch)
+        assert row["status"] == "pending"
+        assert row["retry_count"] == 1, "a self-exit counts against the retry budget"
+
+    @pytest.mark.asyncio
+    async def test_self_exit_fails_operation_over_retry_budget(self, pool, backend, clean_operations, monkeypatch):
+        """A row already at the retry limit is failed on self-exit, not handed back forever."""
+        row = await self._stop_at_retry_count(pool, backend, retry_count=2, self_exit=True, monkeypatch=monkeypatch)
         assert row["status"] == "failed", "a row over the retry budget must not be re-claimed forever"
         assert row["worker_id"] is None
         assert "retry_count" in row["error_message"]

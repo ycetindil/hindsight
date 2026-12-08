@@ -33,6 +33,23 @@ SettleFn = Callable[[str], Awaitable[None]]
 BANK_PREFIX = "systest-"
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    # Accept `-n` and ignore it. A shell or agent that exports `PYTEST_ADDOPTS=-n 3` to tame the
+    # api-slim suite otherwise aborts this one with "unrecognized arguments: -n": pytest-xdist is
+    # not installed here, and running in parallel would be wrong anyway, since every worker would
+    # start its own server on the one fixed pg0 port. `_addoption` because pytest reserves
+    # lowercase short flags for itself; it is the same call pytest-xdist makes to register `-n`.
+    parser.getgroup("system-tests")._addoption("-n", dest="ignored_numprocesses", default=None)
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    if config.getoption("ignored_numprocesses") is not None:
+        config.issue_config_time_warning(
+            pytest.PytestConfigWarning("-n is ignored: the system tests run serially against one server."),
+            stacklevel=2,
+        )
+
+
 @pytest.fixture(scope="session")
 def stubs() -> Stubs:
     return Stubs()
@@ -134,6 +151,45 @@ def decision_model_server(stub_server, tmp_path_factory: pytest.TempPathFactory)
             "HINDSIGHT_API_DECISION_MODEL_PROVIDER": "typesafe",
             "HINDSIGHT_API_DECISION_MODEL_API_KEY": "stub-key",
             "HINDSIGHT_API_DECISION_MODEL_BASE_URL": stub_server.url,
+            "HINDSIGHT_API_WORKER_ENABLED": "false",
+        },
+    )
+    yield server
+    server.stop()
+
+
+@pytest.fixture(scope="session")
+def knowledge_reranker_server(stub_server, tmp_path_factory: pytest.TempPathFactory) -> Iterator[object]:
+    """A server whose knowledge-bank search reranks with the stub's Cohere-style /rerank, pictures
+    included. Only knowledge search: recall keeps its own reranker. HTTP only, as ``decision_model_server``."""
+    log_path: Path = tmp_path_factory.mktemp("knowledge-reranker-server") / "server.log"
+    server = start_hindsight_server(
+        stub_url=stub_server.url,
+        log_path=log_path,
+        extra_env={
+            "HINDSIGHT_API_KB_RERANKER_URL": f"{stub_server.url}/rerank",
+            "HINDSIGHT_API_KB_RERANKER_API_KEY": "stub-key",
+            "HINDSIGHT_API_KB_RERANKER_MODEL": "stub-reranker",
+            "HINDSIGHT_API_WORKER_ENABLED": "false",
+        },
+    )
+    yield server
+    server.stop()
+
+
+@pytest.fixture(scope="session")
+def knowledge_reranker_opt_in_server(stub_server, tmp_path_factory: pytest.TempPathFactory) -> Iterator[object]:
+    """``knowledge_reranker_server`` with ``HINDSIGHT_API_KB_ENABLE_RERANKING=false``: the reranker is set
+    up, but only a search that asks for it is reranked. A process of its own: the flag is server-level."""
+    log_path: Path = tmp_path_factory.mktemp("knowledge-reranker-opt-in-server") / "server.log"
+    server = start_hindsight_server(
+        stub_url=stub_server.url,
+        log_path=log_path,
+        extra_env={
+            "HINDSIGHT_API_KB_RERANKER_URL": f"{stub_server.url}/rerank",
+            "HINDSIGHT_API_KB_RERANKER_API_KEY": "stub-key",
+            "HINDSIGHT_API_KB_RERANKER_MODEL": "stub-reranker",
+            "HINDSIGHT_API_KB_ENABLE_RERANKING": "false",
             "HINDSIGHT_API_WORKER_ENABLED": "false",
         },
     )
@@ -295,30 +351,94 @@ def echo_primary_server(stub_server, tmp_path_factory: pytest.TempPathFactory) -
     server.stop()
 
 
+#: The schema of the tag-scope server. Its own, so the validator also governs the work its
+#: worker runs: on the shared schema the default server's worker (no validator) claimed about
+#: half of its queued work, and its worker claimed other stories' work (issue #6387).
+SCOPED_SCHEMA = "systest_scoped"
+
+
 @pytest.fixture(scope="session")
 def scoped_server(stub_server, tmp_path_factory: pytest.TempPathFactory) -> Iterator[object]:
     """A server whose operation validator confines each API key to ``user:<key>`` + ``kind:rule``.
 
     The validator (``server_extensions/tag_scope_validator.py``) is server-level, so it costs
-    a process of its own. Session-scoped and started lazily, like ``typesafe_server``.
+    a process of its own. Session-scoped and started lazily, like ``typesafe_server``. Its
+    stories retain and import asynchronously, so it keeps its worker, on a schema of its own.
     """
     log_path: Path = tmp_path_factory.mktemp("scoped-server") / "server.log"
     server = start_hindsight_server(
         stub_url=stub_server.url,
         log_path=log_path,
         extra_env={
+            "HINDSIGHT_API_DATABASE_SCHEMA": SCOPED_SCHEMA,
             "HINDSIGHT_API_OPERATION_VALIDATOR_EXTENSION": "tag_scope_validator:UserTagScope",
             "PYTHONPATH": str(Path(__file__).resolve().parent.parent / "server_extensions"),
         },
     )
+    asyncio.run(_delete_leftover_banks(server.url))
     yield server
     server.stop()
+
+
+@pytest.fixture
+async def scoped_bank(scoped_server) -> AsyncIterator[str]:
+    """A bank of this test's own on ``scoped_server``, deleted when the test ends."""
+    name = f"{BANK_PREFIX}{uuid.uuid4().hex[:12]}"
+    yield name
+    client = Hindsight(base_url=scoped_server.url)
+    with contextlib.suppress(Exception):
+        await client.banks.delete_bank(name)
+    await client.aclose()
 
 
 #: The schema of the publication-rules server. Its own, because the hook it tests runs in
 #: the worker: on the shared schema the default server's worker (no validator) claimed its
 #: refreshes about half the time and stored the page the validator would have refused.
 PUBLISHING_SCHEMA = "systest_publishing"
+
+
+#: Its own schema, so the default server's worker never claims (and stamps) this server's tasks.
+OTEL_SCHEMA = "systest_otel"
+
+
+@pytest.fixture(scope="session")
+def otel_server(stub_server, tmp_path_factory: pytest.TempPathFactory) -> Iterator[object]:
+    """A server with OpenTelemetry tracing on, so a caller's ``traceparent`` is honoured.
+
+    Tracing only reads incoming trace context when an OTLP endpoint is set. Nothing listens on
+    the one given here: exporting fails quietly in the background, and the stories only read the
+    trace ids the server records, never the exported spans.
+    """
+    from hindsight_system_tests.server import free_port
+
+    log_path: Path = tmp_path_factory.mktemp("otel-server") / "server.log"
+    server = start_hindsight_server(
+        stub_url=stub_server.url,
+        log_path=log_path,
+        extra_env={
+            "HINDSIGHT_API_DATABASE_SCHEMA": OTEL_SCHEMA,
+            "HINDSIGHT_API_OTEL_TRACES_ENABLED": "true",
+            "HINDSIGHT_API_OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{free_port()}",
+        },
+    )
+    yield server
+    server.stop()
+
+
+@pytest.fixture
+async def otel_client(otel_server) -> AsyncIterator[Hindsight]:
+    client = Hindsight(base_url=otel_server.url)
+    yield client
+    await client.aclose()
+
+
+@pytest.fixture
+async def otel_bank(otel_client: Hindsight) -> AsyncIterator[str]:
+    """A bank of this test's own on ``otel_server``, deleted when the test ends."""
+    name = f"{BANK_PREFIX}{uuid.uuid4().hex[:12]}"
+    yield name
+    with contextlib.suppress(Exception):
+        await otel_client.banks.delete_bank(name)
 
 
 @pytest.fixture(scope="session")
@@ -587,6 +707,20 @@ async def split_embeddings_client(split_embeddings_server) -> AsyncIterator[Hind
 @pytest.fixture
 async def decision_model_client(decision_model_server) -> AsyncIterator[Hindsight]:
     client = Hindsight(base_url=decision_model_server.url)
+    yield client
+    await client.aclose()
+
+
+@pytest.fixture
+async def knowledge_reranker_client(knowledge_reranker_server) -> AsyncIterator[Hindsight]:
+    client = Hindsight(base_url=knowledge_reranker_server.url)
+    yield client
+    await client.aclose()
+
+
+@pytest.fixture
+async def knowledge_reranker_opt_in_client(knowledge_reranker_opt_in_server) -> AsyncIterator[Hindsight]:
+    client = Hindsight(base_url=knowledge_reranker_opt_in_server.url)
     yield client
     await client.aclose()
 

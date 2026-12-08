@@ -18,6 +18,9 @@ logger = logging.getLogger(__name__)
 
 # Version upgrade paths to test
 # Format: (old_version, new_version)
+# CI's LLM_MAX_RETRIES=14 waits up to ~10 min for a busy shared LLM (429); outlast it.
+LLM_BUSY_TIMEOUT = 900
+
 UPGRADE_PATHS = [
     ("v0.3.0", "HEAD"),
 ]
@@ -61,7 +64,7 @@ class TestUpgrade:
             llm_model=llm_config["model"],
         ) as old:
             server = old.start()
-            client = httpx.Client(base_url=server.url, timeout=60)
+            client = httpx.Client(base_url=server.url, timeout=LLM_BUSY_TIMEOUT)
 
             # Store memories
             resp = client.post(
@@ -102,7 +105,7 @@ class TestUpgrade:
             llm_model=llm_config["model"],
         ) as new:
             server = new.start()
-            client = httpx.Client(base_url=server.url, timeout=60)
+            client = httpx.Client(base_url=server.url, timeout=LLM_BUSY_TIMEOUT)
 
             # Verify recall returns data
             resp = client.post(
@@ -166,29 +169,35 @@ class TestUpgrade:
             llm_model=llm_config["model"],
         ) as old:
             server = old.start()
-            client = httpx.Client(base_url=server.url, timeout=60)
+            client = httpx.Client(base_url=server.url, timeout=LLM_BUSY_TIMEOUT)
 
-            # Store memory with document
-            resp = client.post(
-                f"/v1/default/banks/{bank_id}/memories",
-                json={
-                    "items": [
-                        {
-                            "content": "The quarterly report shows 25% revenue growth.",
-                            "context": "Q1 financial review",
-                            "document_id": doc_id,
-                        }
-                    ]
-                },
-            )
-            assert resp.status_code == 200, f"Failed to store document: {resp.text}"
+            # Store memory with document. Retain is synchronous here, but the old version's
+            # real-LLM extraction sometimes returns no facts for this one sentence ("0 facts
+            # extracted ... document tracked, no facts"), which leaves the document with no
+            # units before the upgrade even starts (#6795). Re-retain until it has some, so
+            # the post-upgrade count is a real check on the upgrade.
+            old_unit_count = 0
+            for _ in range(3):
+                resp = client.post(
+                    f"/v1/default/banks/{bank_id}/memories",
+                    json={
+                        "items": [
+                            {
+                                "content": "The quarterly report shows 25% revenue growth.",
+                                "context": "Q1 financial review",
+                                "document_id": doc_id,
+                            }
+                        ]
+                    },
+                )
+                assert resp.status_code == 200, f"Failed to store document: {resp.text}"
 
-            # Verify document exists
-            resp = client.get(f"/v1/default/banks/{bank_id}/documents")
-            assert resp.status_code == 200
-            docs = resp.json()["items"]
-            doc_ids = [d["id"] for d in docs]
-            assert doc_id in doc_ids, f"Document not found in old version: {doc_ids}"
+                resp = client.get(f"/v1/default/banks/{bank_id}/documents/{doc_id}")
+                assert resp.status_code == 200, f"Document not found in old version: {resp.text}"
+                old_unit_count = resp.json()["memory_unit_count"]
+                if old_unit_count > 0:
+                    break
+            assert old_unit_count > 0, f"{old_version} extracted no facts from the document in 3 retains"
 
             client.close()
 
@@ -204,7 +213,7 @@ class TestUpgrade:
             llm_model=llm_config["model"],
         ) as new:
             server = new.start()
-            client = httpx.Client(base_url=server.url, timeout=60)
+            client = httpx.Client(base_url=server.url, timeout=LLM_BUSY_TIMEOUT)
 
             # Verify document still exists
             resp = client.get(f"/v1/default/banks/{bank_id}/documents")
@@ -218,7 +227,9 @@ class TestUpgrade:
             assert resp.status_code == 200
             doc_info = resp.json()
             assert doc_info["id"] == doc_id
-            assert doc_info["memory_unit_count"] > 0
+            assert doc_info["memory_unit_count"] >= old_unit_count, (
+                f"Lost memory units after upgrade: {old_unit_count} -> {doc_info['memory_unit_count']}"
+            )
 
             # Cleanup
             resp = client.delete(f"/v1/default/banks/{bank_id}")
@@ -245,7 +256,7 @@ class TestUpgrade:
             llm_model=llm_config["model"],
         ) as old:
             server = old.start()
-            client = httpx.Client(base_url=server.url, timeout=60)
+            client = httpx.Client(base_url=server.url, timeout=LLM_BUSY_TIMEOUT)
 
             # Create bank by storing a memory
             resp = client.post(
@@ -289,7 +300,7 @@ class TestUpgrade:
             llm_model=llm_config["model"],
         ) as new:
             server = new.start()
-            client = httpx.Client(base_url=server.url, timeout=60)
+            client = httpx.Client(base_url=server.url, timeout=LLM_BUSY_TIMEOUT)
 
             # Verify the disposition is preserved. The profile endpoints are retired (410), and
             # bank config shows only per-bank config overrides, not the legacy banks.disposition

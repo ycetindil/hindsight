@@ -1,6 +1,6 @@
 """Multimodal embedders for knowledge banks: one embedding space for text, images, audio and video.
 
-One embedder per server (``HINDSIGHT_API_KNOWLEDGE_EMBEDDINGS_PROVIDER``). What it embeds decides
+One embedder per server (``HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER``). What it embeds decides
 which media types can be ingested: a model without video simply refuses video files, and a PDF is
 embedded from its text layer alone when the model has no images.
 
@@ -11,7 +11,7 @@ embedded from its text layer alone when the model has no images.
 * ``cohere`` — Cohere Embed v4 (text/image).
 * ``openai`` — any OpenAI-compatible ``/v1/embeddings`` server; its modalities are configured.
 * ``text`` — any memory-bank embeddings provider, text only: the memory banks' own embedder, or
-  one configured with ``HINDSIGHT_API_KNOWLEDGE_TEXT_EMBEDDINGS_*`` (each a
+  one configured with ``HINDSIGHT_API_KB_TEXT_EMBEDDINGS_*`` (each a
   ``HINDSIGHT_API_EMBEDDINGS_*`` setting, read the same way).
 
 Every passage reaches the embedder as bytes plus a MIME type (a PNG page, an m4a window, an
@@ -166,22 +166,19 @@ class LocalGemmaEmbedder(KnowledgeEmbedder):
         out: list[list[float]] = []
         # The lock is taken per model batch, not per call, so a search arriving during a long
         # ingest waits for one batch rather than the whole document.
-        for start in range(0, len(inputs), self._batch_size):
+        for batch in _model_batches(inputs, self._batch_size):
             with self._lock:
                 st = self._load()
                 processor = st[0].processor.image_processor
                 processor.max_soft_tokens = processor.image_seq_length = image_tokens or self._image_tokens
                 vectors = st.encode(
-                    inputs[start : start + self._batch_size],
-                    batch_size=self._batch_size,
+                    batch,
+                    batch_size=len(batch),
                     normalize_embeddings=True,
                     truncate_dim=self._truncate,
                     show_progress_bar=False,
                 )
-                if any(
-                    isinstance(i, dict) and ("video" in i or "audio" in i)
-                    for i in inputs[start : start + self._batch_size]
-                ):
+                if any(_is_clip(i) for i in batch):
                     # Every clip length allocates differently sized blocks and the caching allocator
                     # keeps them all: video ingest grew past 26GB on an M3 Max without this.
                     _release_device_cache()
@@ -230,6 +227,41 @@ class LocalGemmaEmbedder(KnowledgeEmbedder):
                 inp["text"] = f"{_QUERY_PREFIX}{text} {placeholders}"
         vectors = await asyncio.to_thread(self._encode, [inp])
         return vectors[0]
+
+
+def _is_clip(model_input: Any) -> bool:
+    return isinstance(model_input, dict) and ("video" in model_input or "audio" in model_input)
+
+
+#: Characters of text in one model batch. A batch's memory grows with its tokens, not its count: 32 windows of
+#: a 43 KB census table (5,000 digits each, thousands of tokens) ran past 10 GB on CPU, where 8 took 3.4 GB.
+_TEXT_BATCH_CHARS = 16_000
+
+
+def _model_batches(inputs: list[Any], size: int) -> Iterator[list[Any]]:
+    """``inputs`` in order: ``size`` at a time and at most ``_TEXT_BATCH_CHARS`` of text, an audio or video
+    clip alone. One 30 s clip took 2 GB on CPU, so the 32 a batch held ran a server to 42 GB and the machine
+    out of memory."""
+    batch: list[Any] = []
+    chars = 0
+    for model_input in inputs:
+        if _is_clip(model_input):
+            if batch:
+                yield batch
+                batch, chars = [], 0
+            yield [model_input]
+            continue
+        length = len(model_input) if isinstance(model_input, str) else 0
+        if batch and chars + length > _TEXT_BATCH_CHARS:
+            yield batch
+            batch, chars = [], 0
+        batch.append(model_input)
+        chars += length
+        if len(batch) == size:
+            yield batch
+            batch, chars = [], 0
+    if batch:
+        yield batch
 
 
 def _release_device_cache() -> None:
@@ -345,12 +377,12 @@ _IN_FLIGHT: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, tuple[int, asyn
 
 @contextlib.asynccontextmanager
 async def _in_flight():
-    """One of this process's ``knowledge_embeddings_max_in_flight`` slots for a remote embedder request,
+    """One of this process's ``kb_embeddings_max_in_flight`` slots for a remote embedder request,
     per event loop (a semaphore belongs to the loop it is used on). Time spent waiting for one is the
     ``embed.wait_slot`` phase of the ingest batch it serves."""
     from ..config import get_config
 
-    limit = get_config().knowledge_embeddings_max_in_flight
+    limit = get_config().kb_embeddings_max_in_flight
     if limit <= 0:
         yield
         return
@@ -680,7 +712,7 @@ class TextEmbedder(KnowledgeEmbedder):
     """A memory-bank embeddings provider, text only: for servers without a multimodal model.
 
     Either the memory banks' own embedder, or a second one built from the
-    ``HINDSIGHT_API_KNOWLEDGE_TEXT_EMBEDDINGS_*`` settings, initialized on first use.
+    ``HINDSIGHT_API_KB_TEXT_EMBEDDINGS_*`` settings, initialized on first use.
     """
 
     provider = "text"
@@ -751,27 +783,27 @@ def _require(embedder: KnowledgeEmbedder, *, image: bytes | None, video: bytes |
 
 
 def create_knowledge_embedder(config: ConfigLike, memory_embeddings: Embeddings) -> KnowledgeEmbedder:
-    provider = config.knowledge_embeddings_provider
+    provider = config.kb_embeddings_provider
     if provider == "local":
-        from ..config import DEFAULT_KNOWLEDGE_EMBEDDINGS_LOCAL_MODEL
+        from ..config import DEFAULT_KB_EMBEDDINGS_LOCAL_MODEL
 
         return LocalGemmaEmbedder(
-            config.knowledge_embeddings_model or DEFAULT_KNOWLEDGE_EMBEDDINGS_LOCAL_MODEL,
-            dimensions=config.knowledge_embeddings_dimensions,
-            device=config.knowledge_embeddings_device,
-            batch_size=config.knowledge_embeddings_batch_size,
-            image_tokens=config.knowledge_image_tokens,
+            config.kb_embeddings_model or DEFAULT_KB_EMBEDDINGS_LOCAL_MODEL,
+            dimensions=config.kb_embeddings_dimensions,
+            device=config.kb_embeddings_device,
+            batch_size=config.kb_embeddings_batch_size,
+            image_tokens=config.kb_image_tokens,
         )
-    dimensions = config.knowledge_embeddings_dimensions
-    batch_size = config.knowledge_embeddings_batch_size
+    dimensions = config.kb_embeddings_dimensions
+    batch_size = config.kb_embeddings_batch_size
     if provider in ("gemini", "vertex"):
-        from ..config import DEFAULT_KNOWLEDGE_EMBEDDINGS_GEMINI_MODEL
+        from ..config import DEFAULT_KB_EMBEDDINGS_GEMINI_MODEL
 
         vertex = None
         if provider == "vertex":
             if not config.embeddings_vertexai_project_id:
                 raise ValueError(
-                    "HINDSIGHT_API_KNOWLEDGE_EMBEDDINGS_PROVIDER=vertex needs HINDSIGHT_API_EMBEDDINGS_VERTEXAI_PROJECT_ID "
+                    "HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER=vertex needs HINDSIGHT_API_EMBEDDINGS_VERTEXAI_PROJECT_ID "
                     "(or HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID)"
                 )
             vertex = VertexSettings(
@@ -780,53 +812,53 @@ def create_knowledge_embedder(config: ConfigLike, memory_embeddings: Embeddings)
                 service_account_key=config.embeddings_vertexai_service_account_key,
             )
         return GeminiEmbedder(
-            config.knowledge_embeddings_model or DEFAULT_KNOWLEDGE_EMBEDDINGS_GEMINI_MODEL,
-            api_key=config.knowledge_embeddings_api_key or config.embeddings_gemini_api_key,
+            config.kb_embeddings_model or DEFAULT_KB_EMBEDDINGS_GEMINI_MODEL,
+            api_key=config.kb_embeddings_api_key or config.embeddings_gemini_api_key,
             dimensions=dimensions,
             batch_size=batch_size,
             vertex=vertex,
         )
     if provider == "voyage":
-        from ..config import DEFAULT_KNOWLEDGE_EMBEDDINGS_VOYAGE_MODEL
+        from ..config import DEFAULT_KB_EMBEDDINGS_VOYAGE_MODEL
 
         return VoyageEmbedder(
-            config.knowledge_embeddings_model or DEFAULT_KNOWLEDGE_EMBEDDINGS_VOYAGE_MODEL,
-            api_key=_required_key(config.knowledge_embeddings_api_key or os.getenv("VOYAGE_API_KEY"), provider),
-            base_url=config.knowledge_embeddings_base_url,
+            config.kb_embeddings_model or DEFAULT_KB_EMBEDDINGS_VOYAGE_MODEL,
+            api_key=_required_key(config.kb_embeddings_api_key or os.getenv("VOYAGE_API_KEY"), provider),
+            base_url=config.kb_embeddings_base_url,
             dimensions=dimensions,
             batch_size=batch_size,
         )
     if provider == "cohere":
-        from ..config import DEFAULT_KNOWLEDGE_EMBEDDINGS_COHERE_MODEL
+        from ..config import DEFAULT_KB_EMBEDDINGS_COHERE_MODEL
 
         return CohereEmbedder(
-            config.knowledge_embeddings_model or DEFAULT_KNOWLEDGE_EMBEDDINGS_COHERE_MODEL,
-            api_key=_required_key(config.knowledge_embeddings_api_key or config.embeddings_cohere_api_key, provider),
-            base_url=config.knowledge_embeddings_base_url,
+            config.kb_embeddings_model or DEFAULT_KB_EMBEDDINGS_COHERE_MODEL,
+            api_key=_required_key(config.kb_embeddings_api_key or config.embeddings_cohere_api_key, provider),
+            base_url=config.kb_embeddings_base_url,
             dimensions=dimensions,
             batch_size=batch_size,
         )
     if provider == "openai":
-        if not config.knowledge_embeddings_base_url or not config.knowledge_embeddings_model:
+        if not config.kb_embeddings_base_url or not config.kb_embeddings_model:
             raise ValueError(
-                "HINDSIGHT_API_KNOWLEDGE_EMBEDDINGS_PROVIDER=openai needs "
-                "HINDSIGHT_API_KNOWLEDGE_EMBEDDINGS_BASE_URL and HINDSIGHT_API_KNOWLEDGE_EMBEDDINGS_MODEL"
+                "HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER=openai needs "
+                "HINDSIGHT_API_KB_EMBEDDINGS_BASE_URL and HINDSIGHT_API_KB_EMBEDDINGS_MODEL"
             )
         modalities = frozenset(
-            m for m in ALL_MODALITIES if m in config.knowledge_embeddings_modalities.split(",") or m == "text"
+            m for m in ALL_MODALITIES if m in config.kb_embeddings_modalities.split(",") or m == "text"
         )
         return OpenAIEmbedder(
-            config.knowledge_embeddings_model,
-            base_url=config.knowledge_embeddings_base_url,
-            api_key=config.knowledge_embeddings_api_key,
+            config.kb_embeddings_model,
+            base_url=config.kb_embeddings_base_url,
+            api_key=config.kb_embeddings_api_key,
             dimensions=dimensions,
             modalities=modalities,
             batch_size=batch_size,
         )
     if provider == "text":
-        return _text_embedder(config.knowledge_text_embeddings, memory_embeddings)
+        return _text_embedder(config.kb_text_embeddings, memory_embeddings)
     raise ValueError(
-        f"Unknown HINDSIGHT_API_KNOWLEDGE_EMBEDDINGS_PROVIDER '{provider}'. "
+        f"Unknown HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER '{provider}'. "
         "Expected local, gemini, vertex, voyage, cohere, openai or text."
     )
 
@@ -834,7 +866,7 @@ def create_knowledge_embedder(config: ConfigLike, memory_embeddings: Embeddings)
 def _required_key(key: str | None, provider: str) -> str:
     if not key:
         raise ValueError(
-            f"HINDSIGHT_API_KNOWLEDGE_EMBEDDINGS_PROVIDER={provider} needs HINDSIGHT_API_KNOWLEDGE_EMBEDDINGS_API_KEY"
+            f"HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER={provider} needs HINDSIGHT_API_KB_EMBEDDINGS_API_KEY"
             + (" (or VOYAGE_API_KEY)" if provider == "voyage" else " (or the memory banks' Cohere key)")
         )
     return key

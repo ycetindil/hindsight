@@ -23,6 +23,13 @@ import {
   type KnowledgeBankConfig,
   type KnowledgeBankConfigUpdates,
 } from "./knowledge-banks";
+import type {
+  KnowledgeBankListResponse,
+  KnowledgeDeletedResponse,
+  KnowledgeDocumentListResponse,
+  KnowledgeTagsResponse,
+  KnowledgeTimeseriesResponse,
+} from "@vectorize-io/hindsight-client";
 
 /**
  * Reduce an API error `details` value to a string safe to render in a toast.
@@ -68,6 +75,21 @@ export type RetainContentBlock =
   | { type: "text"; text: string }
   | { type: "image"; source: RetainAttachmentSource }
   | { type: "file"; source: RetainAttachmentSource; filename?: string };
+
+/** `GET /banks/{id}/stats/summary`: one bank's window, summed up by the server. */
+export interface StatsSummary {
+  bank_id: string;
+  start_date: string;
+  end_date: string;
+  /** Memories per UTC hour by fact type; only hours that have memories. */
+  hours: Array<{ time: string; world: number; experience: number; observation: number }>;
+  /** Every answer below is null when the bank's memory store can't give it. */
+  documents: number | null;
+  harnesses: Array<{ name: string; count: number }> | null;
+  entities: Array<{ name: string; count: number }> | null;
+  strongest_observation: { text: string; time: string; proof_count: number | null } | null;
+  first_memory: { text: string; time: string } | null;
+}
 
 export interface WebhookHttpConfig {
   method: string;
@@ -244,13 +266,25 @@ export interface LLMRequestTokenSums {
 /** Column the stats can be split by, one chart line per value. */
 export type LLMStatsSplit = "model" | "operation";
 
+/** One model's or operation's sums within a stats bucket. */
+export interface LLMRequestSeriesSums {
+  calls: number;
+  tokens: number;
+  /** Failed calls. Absent from servers that predate it. */
+  errors?: number | null;
+  /** Summed call durations. Absent from servers that predate it. */
+  duration_ms?: number | null;
+}
+
 export interface LLMRequestStatsBucket {
   time: string;
   statuses: Record<string, number>;
   total: number;
   tokens: LLMRequestTokenSums;
-  /** Only with split_by: calls and tokens per model or operation. */
-  series?: Record<string, { calls: number; tokens: number }> | null;
+  /** Summed call durations; calls overlap, so it can exceed the bucket's length. */
+  duration_ms?: number | null;
+  /** Only with split_by: sums per model or operation. */
+  series?: Record<string, LLMRequestSeriesSums> | null;
 }
 
 export interface LLMRequestStatsResponse {
@@ -359,7 +393,8 @@ export type ModeFallbackReason =
   | "source_query_changed"
   | "structured_doc_unreadable"
   | "delta_ops_failed"
-  | "delta_ops_all_skipped";
+  | "delta_ops_all_skipped"
+  | "grounding_gone";
 
 export type RefreshOutcome =
   | "content_written"
@@ -836,6 +871,12 @@ export class ControlPlaneClient {
     );
   }
 
+  /** A bank's memories and documents between two dates, summed up by the server. */
+  async getStatsSummary(bankId: string, startDate: string, endDate: string) {
+    const query = new URLSearchParams({ start_date: startDate, end_date: endDate });
+    return this.fetchApi<StatsSummary>(bankStatsApi(bankId, `/summary?${query}`));
+  }
+
   /**
    * Get graph data
    */
@@ -904,8 +945,14 @@ export class ControlPlaneClient {
         mental_model_id?: string | null;
         created_at: string;
         updated_at?: string | null;
+        /** When a worker picked it up (last attempt); null while queued and on parent batches. */
+        started_at?: string | null;
+        /** When it completed, failed or was cancelled; null while it runs. */
+        completed_at?: string | null;
         status: string;
         error_message: string | null;
+        /** How many times the worker retried this operation after a failure. */
+        retry_count?: number | null;
         /** For a pending operation, a value in the future means the worker is
          *  holding it back until then — a mental-model refresh waiting out
          *  min_refresh_interval_seconds, or an extension deferring the task. */
@@ -982,10 +1029,10 @@ export class ControlPlaneClient {
   }
 
   /** The bank's observations as a tree of topic folders (experimental, no LLM). */
-  async getObservationTree(bankId: string, filter?: TagFilter) {
+  async getObservationTree(bankId: string, filter?: TagFilter, signal?: AbortSignal) {
     const params = new URLSearchParams({ bank_id: bankId });
     if (filter) appendTagFilter(params, filter);
-    return this.fetchApi<ObservationTreeFolder>(`/api/observations/tree?${params}`);
+    return this.fetchApi<ObservationTreeFolder>(`/api/observations/tree?${params}`, { signal });
   }
 
   /**
@@ -1744,6 +1791,8 @@ export class ControlPlaneClient {
       operation_type: string | null;
       created_at: string | null;
       updated_at: string | null;
+      /** When a worker picked it up (last attempt); a parent batch takes its first sub-batch's. */
+      started_at?: string | null;
       completed_at: string | null;
       error_message: string | null;
       next_retry_at?: string | null;
@@ -2469,7 +2518,7 @@ export class ControlPlaneClient {
     });
   }
 
-  // ── Knowledge banks (/api/knowledge-banks proxy) ──────────────────────────
+  // ── Knowledge banks (/api/knowledge-banks routes) ──────────────────────────
 
   /** One page, newest first; `q` matches part of the bank id. */
   async listKnowledgeBanks(params: { limit?: number; offset?: number; q?: string } = {}) {
@@ -2478,10 +2527,9 @@ export class ControlPlaneClient {
     if (params.offset !== undefined) query.set("offset", String(params.offset));
     if (params.q) query.set("q", params.q);
     const qs = query.toString();
-    return this.fetchApi<{ banks: KnowledgeBank[]; total: number; limit: number; offset: number }>(
-      knowledgeApi() + (qs ? `?${qs}` : ""),
-      { cache: "no-store" as RequestCache }
-    );
+    return this.fetchApi<KnowledgeBankListResponse>(knowledgeApi() + (qs ? `?${qs}` : ""), {
+      cache: "no-store" as RequestCache,
+    });
   }
 
   /** Every knowledge bank, page by page: for views that show them all (the banks page, the
@@ -2509,7 +2557,7 @@ export class ControlPlaneClient {
   }
 
   async deleteKnowledgeBank(bankId: string) {
-    return this.fetchApi<{ deleted: boolean }>(knowledgeApi(bankId), { method: "DELETE" });
+    return this.fetchApi<KnowledgeDeletedResponse>(knowledgeApi(bankId), { method: "DELETE" });
   }
 
   async getKnowledgeBankConfig(bankId: string) {
@@ -2533,6 +2581,61 @@ export class ControlPlaneClient {
     });
   }
 
+  // A knowledge bank's background jobs: the same shapes as a memory bank's (one job table), but
+  // under /knowledge-banks — the memory banks' operations endpoints refuse a knowledge bank.
+
+  async listKnowledgeBankOperations(
+    bankId: string,
+    options?: Parameters<ControlPlaneClient["listOperations"]>[1]
+  ): ReturnType<ControlPlaneClient["listOperations"]> {
+    const params = new URLSearchParams();
+    if (options?.status) params.append("status", options.status);
+    if (options?.type) params.append("type", options.type);
+    if (options?.limit) params.append("limit", options.limit.toString());
+    if (options?.offset) params.append("offset", options.offset.toString());
+    if (options?.excludeParents) params.append("exclude_parents", "true");
+    const query = params.toString();
+    return this.fetchApi(knowledgeApi(bankId, "operations") + (query ? `?${query}` : ""), {
+      cache: "no-store" as RequestCache,
+    });
+  }
+
+  async getKnowledgeBankOperation(
+    bankId: string,
+    operationId: string,
+    opts?: { includePayload?: boolean }
+  ): ReturnType<ControlPlaneClient["getOperationStatus"]> {
+    const qs = opts?.includePayload ? "?include_payload=true" : "";
+    return this.fetchApi(knowledgeApi(bankId, "operations", operationId) + qs, {
+      cache: "no-store" as RequestCache,
+    });
+  }
+
+  async cancelKnowledgeBankOperation(
+    bankId: string,
+    operationId: string
+  ): ReturnType<ControlPlaneClient["cancelOperation"]> {
+    return this.fetchApi(knowledgeApi(bankId, "operations", operationId), { method: "DELETE" });
+  }
+
+  async retryKnowledgeBankOperation(
+    bankId: string,
+    operationId: string
+  ): ReturnType<ControlPlaneClient["retryOperation"]> {
+    return this.fetchApi(knowledgeApi(bankId, "operations", operationId, "retry"), {
+      method: "POST",
+    });
+  }
+
+  async deleteKnowledgeBankOperation(
+    bankId: string,
+    operationId: string
+  ): ReturnType<ControlPlaneClient["deleteOperation"]> {
+    return this.fetchApi(knowledgeApi(bankId, "operations", operationId, "delete"), {
+      method: "DELETE",
+    });
+  }
+
   async listKnowledgeDocuments(
     bankId: string,
     params: {
@@ -2552,7 +2655,7 @@ export class ControlPlaneClient {
     if (params.q) search.set("q", params.q);
     if (params.status) search.set("status", params.status);
     if (params.media_type) search.set("media_type", params.media_type);
-    return this.fetchApi<{ documents: KnowledgeDocument[]; total: number }>(
+    return this.fetchApi<KnowledgeDocumentListResponse>(
       `${knowledgeApi(bankId, "documents")}?${search}`,
       { cache: "no-store" as RequestCache },
       { suppressErrorToast: quiet }
@@ -2566,7 +2669,7 @@ export class ControlPlaneClient {
   }
 
   async deleteKnowledgeDocument(bankId: string, documentId: string) {
-    return this.fetchApi<{ deleted: boolean }>(knowledgeApi(bankId, "documents", documentId), {
+    return this.fetchApi<KnowledgeDeletedResponse>(knowledgeApi(bankId, "documents", documentId), {
       method: "DELETE",
     });
   }
@@ -2597,18 +2700,27 @@ export class ControlPlaneClient {
     );
   }
 
+  /** The bank's document tags, most used first; `q` is a `*` wildcard pattern, as `listTags`. */
+  async listKnowledgeBankTags(bankId: string, q?: string, limit?: number) {
+    const search = new URLSearchParams();
+    if (q) search.set("q", q);
+    if (limit != null) search.set("limit", String(limit));
+    const query = search.toString();
+    return this.fetchApi<KnowledgeTagsResponse>(
+      `${knowledgeApi(bankId, "tags")}${query ? `?${query}` : ""}`
+    );
+  }
+
   /** `mediaType` counts only documents of that kind. */
   async getKnowledgeTimeseries(bankId: string, period: ActivityPeriod, mediaType?: MediaType) {
     const search = new URLSearchParams({ period });
     if (mediaType) search.set("media_type", mediaType);
-    return this.fetchApi<{
-      bank_id: string;
-      period: string;
-      trunc: "hour" | "day";
-      buckets: ActivityBucket[];
-    }>(`${knowledgeApi(bankId, "stats", "timeseries")}?${search}`, {
-      cache: "no-store" as RequestCache,
-    });
+    return this.fetchApi<KnowledgeTimeseriesResponse>(
+      `${knowledgeApi(bankId, "stats", "timeseries")}?${search}`,
+      {
+        cache: "no-store" as RequestCache,
+      }
+    );
   }
 
   /**
@@ -2771,6 +2883,8 @@ export class ControlPlaneClient {
       trace_id?: string;
       document_id?: string;
       memory_id?: string;
+      operation_id?: string;
+      otel_trace_id?: string;
       group?: boolean;
       start_date?: string;
       end_date?: string;
@@ -2787,6 +2901,8 @@ export class ControlPlaneClient {
     if (options?.trace_id) params.append("trace_id", options.trace_id);
     if (options?.document_id) params.append("document_id", options.document_id);
     if (options?.memory_id) params.append("memory_id", options.memory_id);
+    if (options?.operation_id) params.append("operation_id", options.operation_id);
+    if (options?.otel_trace_id) params.append("otel_trace_id", options.otel_trace_id);
     if (options?.group) params.append("group", "true");
     if (options?.start_date) params.append("start_date", options.start_date);
     if (options?.end_date) params.append("end_date", options.end_date);

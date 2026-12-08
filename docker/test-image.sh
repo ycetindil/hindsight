@@ -9,7 +9,7 @@
 #   ./docker/test-image.sh <image> [target]
 #
 # Arguments:
-#   image   - Docker image to test (e.g., hindsight-api:test, ghcr.io/vectorize-io/hindsight:latest)
+#   image   - Docker image to test (e.g., hindsight-api:test, images.hindsight.ai/hindsight:latest)
 #   target  - Optional: 'cp-only' for control plane, otherwise assumes API image (default: api)
 #
 # Environment variables:
@@ -28,7 +28,7 @@
 #   ./docker/test-image.sh hindsight-api:test
 #
 #   # Test a released image
-#   ./docker/test-image.sh ghcr.io/vectorize-io/hindsight:latest
+#   ./docker/test-image.sh images.hindsight.ai/hindsight:latest
 #
 #   # Test control plane image
 #   ./docker/test-image.sh hindsight-control-plane:test cp-only
@@ -74,7 +74,7 @@ if [ -z "$IMAGE" ]; then
     echo ""
     echo "Examples:"
     echo "  $0 hindsight-api:test"
-    echo "  $0 ghcr.io/vectorize-io/hindsight:latest"
+    echo "  $0 images.hindsight.ai/hindsight:latest"
     echo "  $0 hindsight-control-plane:test cp-only"
     exit 2
 fi
@@ -122,6 +122,14 @@ echo ""
 
 # Remove any existing container with the same name
 docker rm -f "$CONTAINER_NAME" 2>/dev/null || true
+
+# The long HF download timeout is for the model preload at build time only. Baked
+# into the image as an ENV, it makes a blocked huggingface.co check at startup
+# outlast the 300s watchdog, which then kills a healthy container (#6494).
+if docker image inspect --format '{{json .Config.Env}}' "$IMAGE" | grep -q 'HF_HUB_DOWNLOAD_TIMEOUT='; then
+    echo -e "${RED}Image sets HF_HUB_DOWNLOAD_TIMEOUT at runtime; keep it inside the build RUN step${NC}"
+    exit 1
+fi
 
 # Start container based on target type
 echo "Starting container..."

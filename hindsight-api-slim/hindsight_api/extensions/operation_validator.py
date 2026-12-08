@@ -399,7 +399,14 @@ class MemoryReview:
 
     #: False drops the item: the memory is not stored, the observation is not written.
     keep: bool = True
-    #: The item's new tag set, replacing the one shown. None leaves the tags as they are.
+    #: The item's new tag set, replacing the one shown. ``None`` leaves the tags as they are;
+    #: ``[]`` stores the item with no tags at all.
+    #:
+    #: For a retained memory these tags are its own from then on. A later retain of the same
+    #: document that does not extract the memory again (its chunk did not change) keeps them,
+    #: and a change to the document's tags only removes the tags the document dropped and
+    #: adds the ones it gained. Clearing can widen who sees a memory: an untagged memory matches
+    #: the non-strict tag filters (``any``, ``all``) whatever tags they ask for.
     tags: list[str] | None = None
 
 
@@ -492,6 +499,7 @@ class BankReadOperation(StrEnum):
     GET_GRAPH_DATA = "get_graph_data"
     GET_KNOWLEDGE_BASE_TREE = "get_knowledge_base_tree"
     GET_KNOWLEDGE_PAGE = "get_knowledge_page"
+    GET_STATS_SUMMARY = "get_stats_summary"
     GET_MEMORIES_TIMESERIES = "get_memories_timeseries"
     GET_MEMORY_UNIT = "get_memory_unit"
     GET_MENTAL_MODEL_HISTORY = "get_mental_model_history"
@@ -802,6 +810,12 @@ class KnowledgeBankReadOperation(StrEnum):
     SEARCH_KNOWLEDGE_BANK = "search_knowledge_bank"
     #: The bank's ingest settings (``GET /knowledge-banks/{bank_id}/config``).
     GET_KNOWLEDGE_BANK_CONFIG = "get_knowledge_bank_config"
+    #: The bank's document tags with their counts (``GET /knowledge-banks/{bank_id}/tags``).
+    LIST_KNOWLEDGE_BANK_TAGS = "list_knowledge_bank_tags"
+    #: The bank's background jobs (``GET /knowledge-banks/{bank_id}/operations``).
+    LIST_KNOWLEDGE_BANK_OPERATIONS = "list_knowledge_bank_operations"
+    #: One background job (``GET /knowledge-banks/{bank_id}/operations/{operation_id}``).
+    GET_KNOWLEDGE_BANK_OPERATION = "get_knowledge_bank_operation"
 
 
 class KnowledgeBankWriteOperation(StrEnum):
@@ -812,6 +826,9 @@ class KnowledgeBankWriteOperation(StrEnum):
     DELETE_KNOWLEDGE_BANK = "delete_knowledge_bank"
     UPDATE_KNOWLEDGE_BANK_CONFIG = "update_knowledge_bank_config"
     RESET_KNOWLEDGE_BANK_CONFIG = "reset_knowledge_bank_config"
+    CANCEL_KNOWLEDGE_BANK_OPERATION = "cancel_knowledge_bank_operation"
+    RETRY_KNOWLEDGE_BANK_OPERATION = "retry_knowledge_bank_operation"
+    DELETE_KNOWLEDGE_BANK_OPERATION = "delete_knowledge_bank_operation"
 
 
 @dataclass
@@ -819,6 +836,10 @@ class KnowledgeBankReadContext:
     bank_id: str
     operation: KnowledgeBankReadOperation
     request_context: "RequestContext"
+    #: SEARCH_KNOWLEDGE_BANK only: whether the search is to be reranked (the server has a knowledge reranker
+    #: and the request did not set ``enable_reranking: false``). None for every other operation. A search
+    #: that would rerank can still send no rerank request (see ``KnowledgeBankSearchResult.reranked``).
+    rerank: bool | None = None
 
 
 @dataclass
@@ -858,6 +879,10 @@ class KnowledgeBankSearchResult:
     request_context: "RequestContext"
     results_tokens: int
     result_count: int
+    #: Whether a rerank request went to the knowledge reranker. False when the server has none, the
+    #: request set ``enable_reranking: false``, or there was nothing to rerank (no text or picture to
+    #: rerank by, or fewer than two hits the reranker could compare).
+    reranked: bool = False
 
 
 @dataclass
@@ -874,6 +899,8 @@ class KnowledgeBankIngestResult:
     tenant_id: str | None
     api_key_id: str | None
     passages: int
+    #: The document(s)' billable content size (text tokens, or media bytes at a fixed rate).
+    content_tokens: int = 0
 
 
 @dataclass
@@ -887,6 +914,8 @@ class KnowledgeBankDeleteResult:
     bank_id: str
     request_context: "RequestContext"
     passages: int
+    #: The content tokens that went with the deleted passages, for storage metering to decrement.
+    content_tokens: int = 0
 
 
 @dataclass
@@ -1593,9 +1622,11 @@ class OperationValidatorExtension(Extension, ABC):
     async def on_knowledge_bank_search_complete(self, result: KnowledgeBankSearchResult) -> None:
         """Called after a knowledge-bank search returns, with what its results weigh.
 
-        The read gate (validate_knowledge_bank_read) runs before the search and sees only the
-        bank and operation; this fires after, so an extension that meters search by its output
-        tokens (``result.results_tokens``) has the figure it needs. Default: do nothing.
+        The read gate (validate_knowledge_bank_read) runs before the search and sees the bank, the
+        operation and whether the search is to be reranked (``ctx.rerank``); this fires after, so an
+        extension that meters search by its output tokens (``result.results_tokens``) has the figure
+        it needs, and ``result.reranked`` says whether a rerank request was actually sent.
+        Default: do nothing.
         """
         return None
 

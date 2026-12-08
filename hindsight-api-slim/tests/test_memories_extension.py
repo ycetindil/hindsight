@@ -21,6 +21,7 @@ storage instead of the seam.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import uuid
@@ -31,7 +32,6 @@ import pytest
 
 from hindsight_api.engine.chunk_ids import build_chunk_id
 from hindsight_api.engine.db import DatabaseBackend
-from hindsight_api.extensions import OperationValidationError
 from hindsight_api.engine.memories import create_memories, get_memories, set_memories
 from hindsight_api.engine.memories.base import (
     DOC_META_FILE_STORAGE_KEY,
@@ -45,11 +45,14 @@ from hindsight_api.engine.memories.base import (
     RetainResult,
     RetainSession,
     ScanPage,
+    StatsSummaryAggregates,
     StoredMemory,
     StoreWriteConflict,
+    SummaryMemory,
 )
 from hindsight_api.engine.memories.postgres import PostgresMemories
 from hindsight_api.engine.schema import fq_store_table
+from hindsight_api.extensions import OperationValidationError
 
 
 class InMemoryMemories(MemoriesExtension):
@@ -769,6 +772,22 @@ class InMemoryMemories(MemoriesExtension):
         self.calls.append("memories_timeseries")
         return []
 
+    async def stats_summary(self, *, conn, fq_table, bank_id, start, end, entity_limit, tag_groups=None):
+        self.calls.append("stats_summary")
+
+        # A store that answers only what is cheap for it: the earliest memory. The rest stays
+        # None, which the endpoint passes on as "can't say".
+        def when(row: StoredMemory) -> datetime | None:
+            return row.mentioned_at or row.created_at
+
+        rows = sorted(
+            (r for r in self.rows.values() if (t := when(r)) is not None and start <= t < end),
+            key=lambda r: when(r),
+        )
+        return StatsSummaryAggregates(
+            first_memory=SummaryMemory(text=rows[0].text, time=when(rows[0])) if rows else None
+        )
+
     async def observation_scope_counts(self, *, conn, fq_table, bank_id, limit=100, offset=0, tag_groups=None):
         self.calls.append("observation_scope_counts")
         # Same paged shape as list_tags above: the histogram is the store's to group,
@@ -1233,7 +1252,6 @@ async def test_retain_refuses_a_bank_the_store_has_closed_to_writes(restore_defa
 
 import inspect  # noqa: E402
 
-
 # Old page-hook names, kept only so a store written before the rename is still called; the
 # new hooks forward to them. A complete store implements the new names. Remove in 2.x.
 _DEPRECATED_ALIASES = {
@@ -1638,7 +1656,7 @@ async def test_metadata_only_re_put_keeps_no_text_for_a_bank_that_keeps_none(mon
         log_buffer=[],
         start_time=0.0,
         outbox_callback=None,
-        config=SimpleNamespace(store_document_text=False),
+        config=SimpleNamespace(store_document_text=False, default_observation_scopes=None),
     )
 
     assert result is not None
@@ -2249,6 +2267,7 @@ async def test_store_owned_bank_stops_writing_the_postgres_page_search_columns(
             content="Revenue forecast for the platform team.",
             request_context=request_context,
         )
+        await memory.wait_for_background_tasks()  # the create hands its index write off
         # It reached the store's index -- otherwise "not in Postgres" would just mean "lost".
         assert "index_pages" in store.calls
         assert store.knowledge_pages.get(bank), "the page must be searchable in the store"
@@ -2275,6 +2294,37 @@ async def test_store_owned_bank_stops_writing_the_postgres_page_search_columns(
         # index stops that, and both are per-SCHEMA, so they need the deployment-level decision this
         # per-bank flag cannot make. Asserting NULL here would encode a saving that does not exist.
     finally:
+        await memory.delete_bank(bank, request_context=request_context)
+
+
+async def test_a_create_does_not_wait_on_the_page_index_write(memory, request_context, restore_default_store):
+    """The create answers before the store has acked the page's index write.
+
+    A store may pace writes per bank, so waiting here made a burst of creates on one bank take
+    seconds each. The write still has to land: the page is searchable once it does.
+    """
+    release = asyncio.Event()
+
+    class SlowIndex(InMemoryMemories):
+        async def index_pages(self, bank_id, entries):
+            await release.wait()
+            await super().index_pages(bank_id, entries)
+
+    store = SlowIndex({})
+    set_memories(store)
+    bank = "seam-kp-slow-index"
+    try:
+        model = await asyncio.wait_for(
+            memory.create_mental_model(bank, "Refund window", "refunds?", "", request_context=request_context),
+            timeout=30,
+        )
+        assert not store.knowledge_pages.get(bank), "the index write is still held, so nothing is indexed yet"
+
+        release.set()
+        await memory.wait_for_background_tasks()
+        assert model["id"] in store.knowledge_pages[bank], "the handed-off write must still land"
+    finally:
+        release.set()
         await memory.delete_bank(bank, request_context=request_context)
 
 
@@ -2377,7 +2427,8 @@ class _NoRowsConn:
         return None
 
     async def fetchval(self, sql, *args):
-        return None
+        # Except the bank's own row: the export refuses a bank that does not exist.
+        return 1 if sql.startswith("SELECT 1 FROM") and "banks" in sql else None
 
 
 async def test_export_carries_a_store_owned_banks_archived_memories():

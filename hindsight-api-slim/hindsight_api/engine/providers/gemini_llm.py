@@ -26,8 +26,9 @@ from hindsight_api.engine.llm_interface import (
     ProviderContentPolicyError,
 )
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
-from hindsight_api.engine.llm_wrapper import parse_llm_json
+from hindsight_api.engine.llm_wrapper import parse_llm_json, validate_reply
 from hindsight_api.engine.providers.llm_debug import dump_request_on_4xx
+from hindsight_api.engine.providers.openai_compatible_llm import record_retried_attempt
 from hindsight_api.engine.providers.tools_via_schema import SchemaFormat
 from hindsight_api.engine.remote_retry import jittered_backoff
 from hindsight_api.engine.response_models import (
@@ -411,7 +412,7 @@ class GeminiLLM(LLMInterface):
             schema = provider_json_schema(cast("type[BaseModel]", response_format))
             schema_msg = (
                 f"\n\nYou must respond with valid JSON matching this schema:\n"
-                f"{json.dumps(schema, indent=2, ensure_ascii=False)}"
+                f"{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}"
             )
             return (system_instruction + schema_msg) if system_instruction else schema_msg
 
@@ -482,6 +483,7 @@ class GeminiLLM(LLMInterface):
         timeout_retries_left = _TIMEOUT_RETRIES
 
         for attempt in range(max_retries + 1):
+            attempt_started = time.perf_counter()
             try:
                 async with attempt_context() if attempt_context is not None else nullcontext():
                     set_stage(f"llm.gemini.{scope}.attempt={attempt + 1}/{max_retries + 1}")
@@ -526,7 +528,7 @@ class GeminiLLM(LLMInterface):
                     if skip_validation:
                         result = json_data
                     else:
-                        result = response_format.model_validate(json_data)
+                        result = validate_reply(response_format, json_data)
                 else:
                     result = content
 
@@ -724,6 +726,14 @@ class GeminiLLM(LLMInterface):
                     logger.warning(
                         f"Gemini call hit its {self._request_timeout}s deadline with no response; "
                         f"retrying ({timeout_retries_left} left)"
+                    )
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=messages,
+                        error=e,
+                        started=attempt_started,
                     )
                     continue
                 logger.error(f"Gemini call hit its {self._request_timeout}s deadline; giving up")
@@ -936,7 +946,8 @@ class GeminiLLM(LLMInterface):
             generation_config["responseMimeType"] = "application/json"
             if schema:
                 system_texts.append(
-                    "You must respond with valid JSON matching this schema:\n" + json.dumps(schema, ensure_ascii=False)
+                    "You must respond with valid JSON matching this schema:\n"
+                    + json.dumps(schema, separators=(",", ":"), ensure_ascii=False)
                 )
                 # #2699: Gemini always grammar-enforces structured output via its native
                 # response_schema (``strict`` is an OpenAI concept, meaningless here). Set

@@ -2,6 +2,7 @@
 LLM wrapper for unified configuration across providers.
 """
 
+import copy
 import importlib.util
 import json
 import logging
@@ -9,10 +10,11 @@ import re
 import time
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, TypeVar, Union
 
 from json_repair import repair_json
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
+from pydantic_core import ErrorDetails
 
 from .._cross_loop import CrossLoopSemaphore
 from .response_models import LLMCallResult, TokenUsage
@@ -169,18 +171,27 @@ async def _acquire_permits(stack: AsyncExitStack, scope: str) -> None:
     slow LLM call can be attributed to queueing rather than to the provider --
     the two are otherwise indistinguishable in the reported duration (#3881).
     """
+    from ..schema_context import get_current_bank_id, get_current_schema
     from ..worker.background import in_background_task
-    from .llm_trace import record_queue_wait
+    from .llm_trace import current_call_metadata, current_trace_context, record_queue_wait
     from .permit_wait import waiting_for_permit
 
     # Calls from a background worker task yield the next free permit to any waiting
     # live request.
     background = in_background_task()
+    # Waiters take turns by tenant, then bank, so one bank's big document does not
+    # make every other bank's calls wait behind all of its chunks. Inside a bank, the
+    # document closest to done goes first.
+    tenant = get_current_schema()
+    trace_ctx = current_trace_context()
+    bank = (trace_ctx.bank_id if trace_ctx is not None else None) or get_current_bank_id()
+    call_meta = current_call_metadata()
+    document = call_meta.get("document_id") if call_meta else None
     queue_start = time.monotonic()
     # Queued time is not this operation's work; time limits that opted in exclude it (#6140).
     with waiting_for_permit():
         for sem in _semaphores_for_scope(scope):
-            await sem.acquire(background=background)
+            await sem.acquire(background=background, tenant=tenant, bank=bank, document=document)
             stack.callback(sem.release)
     record_queue_wait(time.monotonic() - queue_start)
 
@@ -451,10 +462,87 @@ def parse_llm_json(raw: str) -> Any:
         # failing loudly in that case rather than let an empty object masquerade
         # as a successful parse: callers (retry ladders, the #1833 fail-loud path)
         # rely on JSONDecodeError to retry or surface the failure.
-        repaired = repair_json(cleaned, return_objects=True)
+        #
+        # Repair the text as the model wrote it, not ``cleaned``. The escaping pass
+        # tracks string state by counting quotes, so one unescaped quote inside a
+        # value (Gemma 4: ``"... `cmd".",``) flips it, and every newline between
+        # later fields is escaped as if it were string content. The repair then sees
+        # one long string and returns the first fact plus a list of fragments, which
+        # retain drops as malformed (#6729). ``repair_json`` handles raw control
+        # characters on its own, and ``sanitize_value`` scrubs what it keeps.
+        repaired = repair_json(text, return_objects=True)
         if not repaired:
             raise
         return sanitize_value(repaired)
+
+
+ModelT = TypeVar("ModelT", bound=BaseModel)
+#: Pydantic error types for "wanted an array or object here".
+_CONTAINER_ERRORS = frozenset({"list_type", "dict_type", "model_type", "model_attributes_type", "tuple_type"})
+
+
+def validate_reply(model: type[ModelT], data: Any) -> ModelT:
+    """``model.model_validate(data)``, after decoding any array or object field the model sent as a JSON string.
+
+    Claude Haiku 5.5 on Bedrock opens a string where an array or object belongs and writes the
+    rest of the reply inside it: ``{"facts": "[{...}], \\"deletes\\": []}"}`` (#7075, and the same
+    habit as reflect's ``call``, #6956). Pydantic names each field that wanted an array or object and
+    got a string; only those are decoded, so a real string field is never touched. The string is read
+    as the rest of its parent object first, which gives back the siblings it swallowed (``deletes``
+    above); failing that, as one value with whatever trails it ignored. Anything else still raises.
+    """
+    copied = False
+    while True:
+        try:
+            return model.model_validate(data)
+        except ValidationError as exc:
+            errors = [e for e in exc.errors() if e["type"] in _CONTAINER_ERRORS]
+            if not errors:
+                raise
+            if not copied:  # decoded in place, so never on the caller's reply
+                data, copied = copy.deepcopy(data), True
+            decoded = [".".join(map(str, e["loc"])) for e in errors if _decode_stringified(data, e)]
+            if not decoded:
+                raise
+            logger.info(f"[{model.__name__}] decoded field(s) the model sent as a JSON string: {', '.join(decoded)}")
+
+
+def _decode_stringified(data: Any, error: ErrorDetails) -> bool:
+    """Decode, in place, the string a validation error points at. True when it changed ``data``."""
+    *path, key = error["loc"] or (None,)
+    parent = data
+    for step in path:
+        try:
+            parent = parent[step]
+        except (KeyError, IndexError, TypeError):
+            return False
+    if not isinstance(parent, dict | list) or isinstance(parent, list) and not isinstance(key, int):
+        return False
+    try:
+        value = parent[key]
+    except (KeyError, IndexError, TypeError):
+        return False
+    if not isinstance(value, str):
+        return False
+    decoder = json.JSONDecoder()
+    if isinstance(parent, dict) and isinstance(key, str):
+        try:
+            rest, _ = decoder.raw_decode("{" + json.dumps(key) + ": " + value.strip())
+        except json.JSONDecodeError:
+            pass
+        else:
+            parent[key] = rest[key]
+            for sibling, v in rest.items():
+                parent.setdefault(sibling, v)
+            return True
+    try:
+        decoded, _ = decoder.raw_decode(value.strip())
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(decoded, dict | list):
+        return False
+    parent[key] = decoded
+    return True
 
 
 def reask_messages(messages: list[dict[str, Any]], reply: Any, correction: str) -> list[dict[str, Any]]:
@@ -648,6 +736,16 @@ def create_llm_provider(
 
     elif provider_lower == "cursor":
         return providers.CursorLLM(
+            provider=provider,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            timeout=timeout,
+        )
+
+    elif provider_lower == "antigravity":
+        return providers.AntigravityLLM(
             provider=provider,
             api_key=api_key,
             base_url=base_url,
@@ -1074,6 +1172,7 @@ class LLMProvider:
             "chatgpt",
             "claude-code",
             "cursor",
+            "antigravity",
             "github-copilot",
             "mock",
             "none",
@@ -1528,10 +1627,12 @@ class LLMProvider:
                         **cache_kwarg,
                         **attempt_kwarg,
                     )
-                except Exception as e:
+                except BaseException as e:
                     # The provider call may have succeeded (and incurred token
                     # cost) before local parsing/validation raised; attach the
                     # provider-reported usage to the error trace when available.
+                    # BaseException so a cancelled call (client gone mid-reflect)
+                    # still leaves a span; it is re-raised unchanged (#6624).
                     usage = current_response_usage()
                     get_span_recorder().record_llm_call(
                         provider=self.provider,
@@ -1578,6 +1679,7 @@ class LLMProvider:
         max_backoff: float | None = None,
         tool_choice: LLMToolChoice = LLM_TOOL_CHOICE_REQUIRED,
         declared_tools: list[dict[str, Any]] | None = None,
+        strict_schema: bool = True,
     ) -> "LLMToolCallResult":
         """One turn of a tool-using conversation: the call the model makes next.
 
@@ -1591,6 +1693,9 @@ class LLMProvider:
         not just ``tools`` (the ones this turn may call): declaring the same functions on
         every turn of a conversation keeps its prompt prefix, and the provider's cache of
         it, the same while a turn narrows what it may call.
+
+        ``strict_schema`` holds the reply to the schema with the provider's grammar; ``False``
+        sends it the soft way (in the prompt), for models that run away under the grammar.
         """
         from .llm_trace import SchemaToolTurn, reset_schema_tool_turn, set_schema_tool_turn
         from .providers import tools_via_schema
@@ -1610,11 +1715,29 @@ class LLMProvider:
                 max_backoff=max_backoff,
                 tool_choice=tool_choice,
             )
-        held = tools_via_schema.response_schema(tools, tool_choice)
-        text_messages = tools_via_schema.as_text_messages(
-            [*messages, {"role": "user", "content": tools_via_schema.turn_request(tools, tool_choice)}],
-            declared_tools or tools,
-        )
+        declared = declared_tools or tools
+        # Claude keeps a cached prefix only while the reply schema stays the same, so there every
+        # turn is held to "one of the declared functions" and a forced or narrowed turn is checked
+        # below instead: with a schema per turn kind, no reflect turn read a cache back on Bedrock.
+        # Elsewhere a forced turn keeps its own schema, which small models need to follow it
+        # (Gemma 4 made 1/12 forced searches without it, see tools_via_schema).
+        # The price on Claude: the reply schema no longer holds a turn's own limits. A forced or
+        # narrowed turn is checked below, and the closing ``done``'s cited-handle limits
+        # (reflect's ``_with_cited_handles``) go: an invented handle is dropped when the answer
+        # is read (``_cited_ids``), and a reply that runs to the token cap fails the closing
+        # call, which falls back to the standalone synthesis prompt.
+        shared_shape = self._provider_impl.caches_marked_prefix()
+        reply_choice = LLM_TOOL_CHOICE_REQUIRED if shared_shape else tool_choice
+        held = tools_via_schema.response_schema(declared if shared_shape else tools, reply_choice)
+        request = tools_via_schema.turn_request(tools, tool_choice, as_call=shared_shape)
+        if shared_shape:
+            text_messages = tools_via_schema.with_cached_turn_request(
+                tools_via_schema.as_text_messages(messages, declared, keep_parts=True), request
+            )
+        else:
+            text_messages = tools_via_schema.as_text_messages(
+                [*messages, {"role": "user", "content": request}], declared
+            )
         # The model-call record is built inside ``call``: bound here, it carries the turn's calls.
         turn_token = set_schema_tool_turn(SchemaToolTurn(tools=tools, tool_choice=tool_choice))
         usage = TokenUsage()  # a correction is billed too
@@ -1632,7 +1755,7 @@ class LLMProvider:
                             initial_backoff=initial_backoff,
                             max_backoff=max_backoff,
                             skip_validation=True,
-                            strict_schema=True,
+                            strict_schema=strict_schema,
                         )
                         break
                     except OutputTooLongError:
@@ -1655,8 +1778,11 @@ class LLMProvider:
                     if isinstance(result.content, str)
                     else json.dumps(result.content, ensure_ascii=False)
                 )
-                tool_calls = tools_via_schema.calls_from_reply(reply, tools, tool_choice)
+                tool_calls = tools_via_schema.calls_from_reply(reply, tools, reply_choice)
                 violation = tools_via_schema.reply_violation(reply, tool_calls, tools)
+                forced = tool_choice.function_name
+                if violation is None and forced is not None and tool_calls[0].name != forced:
+                    violation = f"this turn must call `{forced}`, not `{tool_calls[0].name}`"
                 if violation is None:
                     break
                 if correction:
@@ -1671,8 +1797,7 @@ class LLMProvider:
                     {"role": "assistant", "content": reply},
                     {
                         "role": "user",
-                        "content": f"That reply does not fit the required format: {violation}. "
-                        + tools_via_schema.turn_request(tools, tool_choice),
+                        "content": f"That reply does not fit the required format: {violation}. " + request,
                     },
                 ]
         finally:
@@ -1786,10 +1911,12 @@ class LLMProvider:
                         tool_choice=tool_choice,
                         **attempt_kwarg,
                     )
-                except Exception as e:
+                except BaseException as e:
                     # The provider call may have succeeded (and incurred token
                     # cost) before local parsing/validation raised; attach the
                     # provider-reported usage to the error trace when available.
+                    # BaseException so a cancelled call (client gone mid-reflect)
+                    # still leaves a span; it is re-raised unchanged (#6624).
                     usage = current_response_usage()
                     get_span_recorder().record_llm_call(
                         provider=self.provider,

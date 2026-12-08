@@ -36,7 +36,7 @@ from contextlib import AbstractAsyncContextManager, nullcontext
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse, urlunparse
 
-from openai import APIConnectionError, APIStatusError, AsyncOpenAI
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI, Timeout
 
 from hindsight_api.config import get_config
 from hindsight_api.engine.bank_attribution import apply_bank_attribution
@@ -44,9 +44,12 @@ from hindsight_api.engine.cache_affinity import apply_opencode_session
 from hindsight_api.engine.llm_interface import (
     LLMInterface,
     OutputTooLongError,
+    ProviderContentPolicyError,
+    merge_extra_body,
 )
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
 from hindsight_api.engine.llm_transport import build_sdk_timeout, describe_llm_error
+from hindsight_api.engine.llm_wrapper import validate_reply
 from hindsight_api.engine.providers.llm_debug import dump_request_on_4xx
 from hindsight_api.engine.providers.openai_compatible_headers import with_openai_compatible_user_agent
 
@@ -57,6 +60,7 @@ from hindsight_api.engine.providers.openai_compatible_llm import (
     _raise_provider_quota_defer,
     _strip_code_fences,
     _strip_reasoning_tags,
+    record_retried_attempt,
 )
 from hindsight_api.engine.remote_retry import jittered_backoff
 from hindsight_api.engine.response_models import TokenUsage
@@ -154,7 +158,7 @@ def _inject_schema_into_input(input_items: list[dict[str, Any]], schema: dict[st
     """
     schema_msg = (
         f"\n\nYou must respond with valid JSON matching this schema:\n"
-        f"{json.dumps(schema, indent=2, ensure_ascii=False)}"
+        f"{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}"
     )
     items = [dict(item) for item in input_items]
     for item in items:
@@ -232,8 +236,9 @@ class OpenAIResponsesLLM(LLMInterface):
             else:
                 client_kwargs["base_url"] = self.base_url
         if self.timeout:
-            # Per-phase so the connect leg is capped independently (issue #3881).
-            client_kwargs["timeout"] = build_sdk_timeout(self.timeout)
+            # Per-phase so the connect leg is capped independently (issue #3881), built with
+            # openai's own Timeout so it works on openai 3.x (httpx2) and 2.x (httpx) (#7065).
+            client_kwargs["timeout"] = build_sdk_timeout(self.timeout, Timeout)
 
         self._client = AsyncOpenAI(**client_kwargs)
         logger.info(
@@ -294,15 +299,18 @@ class OpenAIResponsesLLM(LLMInterface):
         )
 
     @staticmethod
-    def _raise_if_truncated(response: Any) -> None:
-        """Map a ``max_output_tokens`` truncation to ``OutputTooLongError``."""
+    def _raise_if_incomplete(response: Any) -> None:
+        """Map an incomplete reply: a token cap to ``OutputTooLongError``, a content block
+        to ``ProviderContentPolicyError`` (permanent, so it is never retried — #6503)."""
         if getattr(response, "status", None) != "incomplete":
             return
-        details = getattr(response, "incomplete_details", None)
-        if getattr(details, "reason", None) == "max_output_tokens":
+        reason = getattr(getattr(response, "incomplete_details", None), "reason", None)
+        if reason == "max_output_tokens":
             raise OutputTooLongError(
                 "LLM output exceeded token limits. Input may need to be split into smaller chunks."
             )
+        if reason == "content_filter":
+            raise ProviderContentPolicyError("Provider blocked the request (reason=content_filter); not retrying")
 
     def _record_success(
         self,
@@ -373,6 +381,7 @@ class OpenAIResponsesLLM(LLMInterface):
         """
         last_exception: Exception | None = None
         for attempt in range(max_retries + 1):
+            attempt_started = time.perf_counter()
             try:
                 async with attempt_context() if attempt_context is not None else nullcontext():
                     set_stage(f"llm.{self.provider}.{scope}.attempt={attempt + 1}/{max_retries + 1}")
@@ -413,6 +422,14 @@ class OpenAIResponsesLLM(LLMInterface):
                     f"attempt {attempt + 1}/{max_retries + 1}): {describe_llm_error(e)}"
                 )
                 if attempt < max_retries:
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=params["input"],
+                        error=e,
+                        started=attempt_started,
+                    )
                     await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
                     continue
                 raise
@@ -480,9 +497,6 @@ class OpenAIResponsesLLM(LLMInterface):
             params["reasoning"] = {"effort": self.reasoning_effort}
         if self.openai_service_tier:
             params["service_tier"] = self.openai_service_tier
-        if self._config_extra_body:
-            params["extra_body"] = {**self._config_extra_body}
-
         # Structured output: strict grammar-enforced schema, or the soft
         # schema-in-prompt + json_object fallback.
         if response_format is not None and hasattr(response_format, "model_json_schema"):
@@ -500,20 +514,25 @@ class OpenAIResponsesLLM(LLMInterface):
                 params["input"] = _ensure_json_word_in_user_message(_inject_schema_into_input(input_items, schema))
                 params["text"] = {"format": {"type": "json_object"}}
 
+        # After the schema is set: a configured {"text": {"verbosity": ...}} or
+        # {"reasoning": {"summary": ...}} adds to Hindsight's object instead of replacing it (#6640).
+        if self._config_extra_body:
+            params["extra_body"] = merge_extra_body(params, self._config_extra_body)
+
         apply_bank_attribution(params)
         # opencode-go's /v1/responses requires x-opencode-session the same way
         # /v1/chat/completions does (#4071); the host check inside decides.
         apply_opencode_session(params, base_url=self.base_url)
 
         def parse(response: Any) -> Any:
-            self._raise_if_truncated(response)
+            self._raise_if_incomplete(response)
             usage = self._extract_usage(response)
             duration = time.perf_counter() - start_time
             content = _strip_reasoning_tags(_reply_text(response))
 
             if response_format is not None:
                 json_data = json.loads(_strip_code_fences(content))
-                result: Any = json_data if skip_validation else response_format.model_validate(json_data)
+                result: Any = json_data if skip_validation else validate_reply(response_format, json_data)
             else:
                 result = content
 

@@ -48,7 +48,7 @@
     "darkMode": "Zum Dunkelmodus wechseln",
     "lightMode": "Zum Hellmodus wechseln",
     "bank": {
-      "select": "Speicherbank auswählen...",
+      "select": "Bank auswählen...",
       "allBanks": "Alle Speicherbänke",
       "search": "Speicherbänke durchsuchen...",
       "empty": "Noch keine Speicherbänke vorhanden.",
@@ -478,11 +478,14 @@
     "clientsTitle": "Speicherbank",
     "clientsDescription": "Bankweite Einstellungen: Aliase, Zeitzone und worauf Apps und Agenten zugreifen können.",
     "mcpFailedToSave": "MCP-Einstellungen konnten nicht gespeichert werden",
+    "knowledgeSectionTitle": "Wissensbanken",
+    "knowledgeSectionDescription": "Die Wissensbanken, die Reflect auf dieser Bank zusätzlich durchsucht, und wie es sie durchsucht.",
+    "knowledgeFailedToSave": "Einstellungen der Wissensbanken konnten nicht gespeichert werden",
     "auditEnabledLabel": "Audit-Protokollierung aktivieren",
     "auditEnabledDescription": "Retain-, Recall- und Reflect-Operationen für diesen Speicher aufzeichnen. Überschreibt die Server-Voreinstellung nur für diesen Speicher.",
     "auditServerDefault": "Server-Voreinstellung ({state})",
     "defaultTimezoneLabel": "Standard-Zeitzone",
-    "defaultTimezoneDescription": "Zone für einen Retain-Zeitstempel oder eine Uhrzeit im Inhalt ohne UTC-Offset. IANA-Name wie Europe/Rome.",
+    "defaultTimezoneDescription": "Zone für einen Retain-Zeitstempel oder eine Uhrzeit im Inhalt ohne UTC-Offset, und die Zone, in der das LLM Zeiten von Erinnerungen liest. IANA-Name wie Europe/Rome.",
     "docStorageEnabledLabel": "Dokumenttext speichern",
     "docStorageEnabledDescription": "Rohquelltext beibehalten (Originaldokumente und Chunks). Deaktivieren, um nur abgeleitete Fakten zu behalten. Überschreibt den Serverstandard nur für diese Bank.",
     "docStorageServerDefault": "Serverstandard ({state})",
@@ -491,6 +494,9 @@
     "securityPrivacyFailedToSave": "Fehler beim Speichern der Sicherheits- und Datenschutzeinstellungen",
     "restrictToolsLabel": "Tools einschränken",
     "restrictToolsDescription": "Wenn deaktiviert, sind alle Tools verfügbar. Wenn aktiviert, können nur die ausgewählten Tools für diese Bank aufgerufen werden.",
+    "mcpServerInstructionsLabel": "MCP-Serveranweisungen",
+    "mcpServerInstructionsDescription": "Wird an KI-Tools gesendet, wenn sie sich mit der MCP-URL dieser Bank verbinden, damit sie wissen, wie die Bank zu nutzen ist: zum Beispiel, welches Dokument zuerst gelesen werden soll oder mit welchen Tags neue Fakten gespeichert werden. Bis zu 4.000 Zeichen.",
+    "mcpServerInstructionsPlaceholder": "Lies zuerst das Dokument 'house-rules'. Speichere neue Fakten mit dem Tag 'inbox'.",
     "modelsTitle": "Modelle",
     "modelsDescription": "Anbieterspezifische Modelleinstellungen",
     "geminiFailedToSave": "Gemini-Einstellungen konnten nicht gespeichert werden",
@@ -659,6 +665,7 @@
     "promptBlock": {
       "instructions": "Anweisungen",
       "field": {
+        "default_timezone": "Zeitzone",
         "entities_allow_free_form": "Freiform-Entitäten",
         "entity_labels": "Entitäts-Labels",
         "llm_output_language": "Sprachregel",
@@ -693,8 +700,17 @@
         "retain_optional_fact_dimensions": "Würde dem Modell erlauben, „wann“, „wo“, „wer“ und „warum“ leer zu lassen, statt „N/A“ zu schreiben."
       }
     },
-    "linkedKnowledgeBanksLabel": "Wissensbänke",
-    "linkedKnowledgeBanksDescription": "Reflect auf dieser Bank durchsucht auch die verknüpften Wissensbänke, und deren Dokumente haben Vorrang vor widersprechenden Erinnerungen. Recall und Mental Models lesen sie nicht."
+    "linkedKnowledgeBanksLabel": "Verknüpfte Banken",
+    "linkedKnowledgeBanksDescription": "Reflect auf dieser Bank durchsucht auch die verknüpften Wissensbänke, und deren Dokumente haben Vorrang vor widersprechenden Erinnerungen. Recall und Mental Models lesen sie nicht.",
+    "kbSearchMediaTypesLabel": "Dokumenttypen für Reflect",
+    "kbSearchMediaTypesDescription": "Welche Arten verknüpfter Dokumente die Suche von Reflect zurückgeben darf. Alle angehakt bedeutet keine Begrenzung.",
+    "kbSearchApplyTagsLabel": "Nach den Tags des Reflect filtern",
+    "kbSearchApplyTagsDescription": "Ein Reflect mit Tags liest nur verknüpfte Dokumente, die diese Tags erlauben, nach denselben Regeln wie seine Erinnerungen. Aus: Tags filtern nur Erinnerungen.",
+    "kbMediaType_document": "PDF & Office",
+    "kbMediaType_image": "Bilder",
+    "kbMediaType_audio": "Audio",
+    "kbMediaType_video": "Video",
+    "kbMediaType_text": "Text"
   },
   "bankOperations": {
     "title": "Hintergrundoperationen",
@@ -762,7 +778,9 @@
       "type": "Typ",
       "created": "Erstellt",
       "updated": "Aktualisiert",
-      "completed": "Abgeschlossen",
+      "started": "Gestartet",
+      "ended": "Beendet",
+      "duration": "Dauer",
       "progress": "Fortschritt",
       "lastHeartbeat": "Letzter Heartbeat"
     },
@@ -779,7 +797,8 @@
     },
     "progressEstimateNote": "Die Gesamtzahl ist eine Schätzung vom Start der Konsolidierung und kann steigen, wenn währenddessen neue Erinnerungen hinzukommen — das ist normal.",
     "viewDocument": "Dokument anzeigen",
-    "retryAllDone": "{done} von {total} erneut gestartet"
+    "retryAllDone": "{done} von {total} erneut gestartet",
+    "modelCalls": "Modellaufrufe"
   },
   "dataView": {
     "loadingMemories": "Erinnerungen werden geladen...",
@@ -934,7 +953,6 @@
     "labelEventDate": "Ereignisdatum",
     "memoryCompositionTitle": "Speicherzusammensetzung",
     "retainTracesTitle": "Retain-Traces",
-    "retainTracesSummary": "{calls, plural, one {# Aufruf} other {# Aufrufe}} · {tokens} Tokens",
     "loadingChunks": "Fragmente werden geladen...",
     "noChunksFound": "Keine Fragmente für dieses Dokument gefunden",
     "clickChunksTabToLoad": "Klicken Sie auf den Tab „Fragmente“, um Fragmente zu laden",
@@ -1164,7 +1182,11 @@
     "nextRefreshPaused": "pausiert nach fehlgeschlagener Aktualisierung",
     "nextRefreshRetrying": "Wiederholung, nächster Versuch {time}",
     "nextRefreshRunning": "wird gerade aktualisiert",
-    "hidePages": "Seiten ausblenden"
+    "hidePages": "Seiten ausblenden",
+    "nextRefreshQueued": "in Warteschlange, startet {time}",
+    "nextRefreshQueuedSoon": "in Warteschlange, startet in Kürze",
+    "nextRefreshRetryingSoon": "Wiederholung in Kürze",
+    "nextRefreshRetryingNow": "wird gerade wiederholt"
   },
   "cronPreview": {
     "invalid": "Ungültiger Cron-Ausdruck",
@@ -1479,6 +1501,10 @@
     "actionCreatePage": "Seite erstellen",
     "actionUpdatePageNode": "Seitenknoten aktualisieren",
     "actionDeletePageNode": "Seitenknoten löschen",
+    "actionCreateKnowledgeBank": "Wissensbank erstellen",
+    "actionDeleteKnowledgeBank": "Wissensbank löschen",
+    "actionIngestKnowledgeText": "Wissenstext aufnehmen",
+    "actionDeleteKnowledgeDocument": "Wissensdokument löschen",
     "actionFileRetain": "Datei hochladen",
     "actionUpdateMemory": "Erinnerung aktualisieren",
     "actionUpdateDocument": "Dokument aktualisieren",
@@ -1546,6 +1572,8 @@
   "llmRequestsView": {
     "metricCalls": "Aufrufe",
     "metricTokens": "Tokens",
+    "metricTime": "Zeit",
+    "metricFailures": "Fehler",
     "tokensInput": "Eingabe",
     "tokensOutput": "Ausgabe",
     "tokensThoughts": "Reasoning",
@@ -1616,6 +1644,9 @@
     "memoriesSource": "Quell-Erinnerungen ({count}):",
     "summaryCalls": "Aufrufe",
     "summaryTokens": "Tokens",
+    "summaryTime": "Zeit in Aufrufen",
+    "summaryFailures": "fehlgeschlagene Aufrufe",
+    "timeNote": "Summe der Dauer aller Aufrufe. Aufrufe laufen parallel, daher kann der Wert länger sein als die verstrichene Zeit.",
     "periodLabel": "Zeitraum",
     "showLabel": "Anzeigen",
     "linesLabel": "Linien",
@@ -1623,7 +1654,9 @@
     "splitModel": "Pro Modell",
     "splitOperation": "Pro Vorgang",
     "splitTokenType": "Pro Token-Typ",
-    "runningTotal": "Laufende Summe"
+    "runningTotal": "Laufende Summe",
+    "runSummary": "{calls, plural, one {# Aufruf} other {# Aufrufe}} · {tokens} Tokens · {duration}",
+    "backgroundOperation": "Hintergrundvorgang"
   },
   "observationHistory": {
     "unchanged": "unverändert",
@@ -2219,7 +2252,8 @@
       },
       "stats": {
         "fetch": "Statistiken konnten nicht abgerufen werden",
-        "memoriesTimeseries": "Zeitreihe der Erinnerungen konnte nicht abgerufen werden"
+        "memoriesTimeseries": "Zeitreihe der Erinnerungen konnte nicht abgerufen werden",
+        "summary": "Statistikzusammenfassung konnte nicht geladen werden"
       },
       "version": {
         "fetch": "Version konnte nicht abgerufen werden"
@@ -2353,6 +2387,7 @@
     "fallbackDocUnreadable": "Das gespeicherte Dokument war nicht lesbar",
     "fallbackOpsFailed": "Der Aufruf der Delta-Operationen ist fehlgeschlagen",
     "fallbackOpsAllSkipped": "Jede Delta-Operation wurde abgelehnt",
+    "fallbackGroundingGone": "Keiner der zitierten Fakten der Seite existiert mehr",
     "outcomeWritten": "Neuer Inhalt geschrieben",
     "outcomePreserved": "Keine neuen Fakten, Inhalt behalten",
     "outcomeFailed": "Leeres Ergebnis, Aktualisierung schlägt fehl",
@@ -2378,7 +2413,11 @@
     "paused": "Pausiert",
     "pausedTitle": "Die letzte Aktualisierung ist fehlgeschlagen, daher aktualisiert sich dieses Modell nicht mehr selbst – aktualisieren Sie es, um fortzufahren",
     "retrying": "Wiederholung",
-    "retryingTitle": "Der letzte Versuch ist fehlgeschlagen, ein weiterer steht an – automatische Aktualisierungen stoppen nur, wenn auch dieser fehlschlägt"
+    "retryingTitle": "Der letzte Versuch ist fehlgeschlagen, ein weiterer steht an – automatische Aktualisierungen stoppen nur, wenn auch dieser fehlschlägt",
+    "queued": "In Warteschlange",
+    "queuedTitle": "Eine Aktualisierung steht an und läuft zur unter „Nächste Aktualisierung“ angegebenen Zeit – nichts ist fehlgeschlagen",
+    "refreshing": "Wird aktualisiert",
+    "refreshingTitle": "Eine Aktualisierung läuft gerade"
   },
   "documentHistory": {
     "explainer": "Was jede Änderung an den Fakten und Beobachtungen dieses Dokuments bewirkt hat. Beobachtungen werden neu aufgebaut, nicht versioniert: Entfernt eine Änderung eine, ist ihre ID hier die einzige Spur. Aus den Vorgängen der Bank rekonstruiert, daher fehlen synchrone Retains und Änderungen bei deaktivierter Auto-Konsolidierung. Zeile aufklappen für die IDs; über eine ID fahren, um sie in anderen Zeilen zu finden.",
@@ -2524,6 +2563,7 @@
       "size": "Größe",
       "contentType": "Inhaltstyp",
       "filename": "Dateiname",
+      "documentId": "Dokument-ID",
       "created": "Erstellt",
       "updated": "Aktualisiert",
       "failedTitle": "Dieses Dokument konnte nicht aufgenommen werden",
@@ -2561,8 +2601,9 @@
       "options": "Optionen",
       "tags": "Tags",
       "tagsMatch": "Tag-Abgleich",
-      "tagsAny": "Beliebig",
-      "tagsAll": "Alle",
+      "tagGroups": "Tag-Gruppen (JSON)",
+      "tagGroupsHelp": "Boolesche Tag-Filter, per UND verknüpft, wie bei der Memory-Recall-Suche. Ein Blatt kann \"resolve\": \"fuzzy\" setzen.",
+      "tagGroupsInvalid": "Tag-Gruppen müssen gültiges JSON sein.",
       "noResults": "Keine Abschnitte passen zu dieser Suche.",
       "idle": "Durchsuche diese Bank mit Text, einem Bild, einem Videoclip oder einer beliebigen Kombination.",
       "openPassage": "Im Dokument öffnen",
@@ -2580,7 +2621,6 @@
       "missing": "Existiert nicht mehr"
     },
     "selector": {
-      "select": "Wissensbank auswählen...",
       "search": "Wissensbänke durchsuchen...",
       "empty": "Noch keine Wissensbänke.",
       "noSearchResults": "Keine Wissensbank passt zu deiner Suche.",
@@ -2629,7 +2669,7 @@
       "tagsHelp": "Kommagetrennt. Die Suche kann danach filtern.",
       "filenameLabel": "Dateiname",
       "filenamePlaceholder": "Standard: Dokument-ID.md",
-      "uploadHint": "PDF-Seiten und Bilder werden als Bilder eingebettet, Audio und Video in kurzen Ausschnitten. Kann der Server eine Datei nicht annehmen, steht der Grund hier.",
+      "uploadHint": "PDF, Bilder, Audio, Video, Text und Markdown, Word, PowerPoint, Excel, HTML und EPUB. PDF-Seiten und Bilder werden als Bilder eingebettet, Audio und Video in kurzen Ausschnitten. Kann der Server eine Datei nicht annehmen, steht der Grund hier.",
       "allTagsLabel": "Tags für alle Dateien",
       "applyToAll": "Auf alle anwenden",
       "editFile": "Tags und ID dieser Datei bearbeiten",
@@ -2710,7 +2750,7 @@
         },
         "media_overlap_seconds": {
           "label": "Überlappung (Sekunden)",
-          "description": "Wie viele Sekunden sich ein Abschnitt mit dem nächsten teilt, damit an einem Schnitt nichts verloren geht; muss kürzer als beide Längen sein."
+          "description": "Wie viele Sekunden sich ein Abschnitt mit dem nächsten teilt, damit an einem Schnitt nichts verloren geht; höchstens die Hälfte beider Längen."
         },
         "max_media_seconds": {
           "label": "Längste Datei (Sekunden)",
@@ -2726,6 +2766,8 @@
       "arm_extra_vectors_help": "Streifen, Text und Texteinheiten einer PDF-Seite, gleich durchsucht.",
       "arm_keyword": "Schlüsselwörter",
       "arm_keyword_help": "Volltexttreffer der selteneren Wörter der Anfrage, in jedem Dokument und jeder Sprache.",
+      "arm_document": "Ganze Dokumente",
+      "arm_document_help": "Jede Textpassage der 3 Dokumente, die die Suchen oben am besten einstufen, damit auch ein anders formulierter Teil bewertet wird.",
       "armScore": "Score in dieser Suche",
       "meaningTitle": "Bedeutungsscore",
       "meaningHelp": "Jeder der {count} Kandidaten, aus allen Vektoren bewertet und mit der besten Passage seines Dokuments gemittelt.",
@@ -2739,7 +2781,6 @@
       "rankingHelp": "Bedeutung und Schlüsselwörter auf 0-1 skaliert und gemischt, Schlüsselwörter {weight}%. Verwendete Wörter mit ihrer Seltenheit:",
       "noKeywords": "Keine Schlüsselwortsuche für diese Anfrage.",
       "idfHelp": "Wie selten das Wort in dieser Bank ist (IDF): seltenere zählen mehr.",
-      "referencePage": "Literaturliste, abgewertet",
       "depthTitle": "Tiefenschnitt (Budget {budget})",
       "depthHelp": "Behält die besten {depth} von {total} für das Token-Budget.",
       "budgetTitle": "max_tokens füllen",
@@ -2786,6 +2827,79 @@
     "observations": "Beobachtungen",
     "filesMode": "Dateien",
     "constellationMode": "Konstellation",
-    "sourcesLegend": "Quellen"
+    "sourcesLegend": "Quellen",
+    "refresh": "Aktualisieren"
+  },
+  "wrapped": {
+    "brand": "Hindsight Wrapped",
+    "bannerTitle": "Dein {period} in Erinnerungen",
+    "dialogLabel": "Hindsight Wrapped",
+    "close": "Schließen",
+    "previous": "Zurück",
+    "next": "Weiter",
+    "loading": "{period} wird zurückgespult…",
+    "error": "Dieser Zeitraum konnte nicht geladen werden.",
+    "emptyTitle": "Keine Erinnerungen in {period}",
+    "emptyBody": "Komm wieder, sobald deine Banks Erinnerungen haben.",
+    "introKicker": "Hindsight Wrapped",
+    "introBody": "Das haben deine Banks behalten.",
+    "memoriesLead": "Deine Banks haben",
+    "memoriesTitle": "{count, plural, one {Erinnerung} other {Erinnerungen}}",
+    "memoriesBody": "{facts} Fakten und {observations} Beobachtungen aus {documents} Dokumenten.",
+    "memoriesBodyNoDocuments": "{facts} Fakten und {observations} Beobachtungen.",
+    "rhythmTitle": "Dein Rhythmus",
+    "activeDays": "{count, plural, one {aktiver Tag} other {aktive Tage}}",
+    "longestStreak": "Tage am Stück",
+    "busiestDay": "Aktivster Tag: {day}, mit {count, plural, one {# Erinnerung} other {# Erinnerungen}}.",
+    "namesTitle": "Die Namen in deinem Kopf",
+    "personaLead": "Wenn die Erinnerungen flossen, warst du",
+    "persona": {
+      "nightOwl": {
+        "title": "Eine Nachteule",
+        "body": "Die meisten Erinnerungen kamen gegen {hour}:00. Die besten Ideen kommen nach Einbruch der Dunkelheit."
+      },
+      "earlyBird": {
+        "title": "Ein Frühaufsteher",
+        "body": "Die meisten Erinnerungen kamen gegen {hour}:00, bevor die Welt aufwachte."
+      },
+      "nineToFive": {
+        "title": "Ein Morgenmensch",
+        "body": "Die meisten Erinnerungen kamen gegen {hour}:00. Konzentriert arbeiten vor dem Mittag."
+      },
+      "afternoon": {
+        "title": "Ein Nachmittags-Macher",
+        "body": "Die meisten Erinnerungen kamen gegen {hour}:00. Nach dem Mittag läuft es bei dir."
+      },
+      "evening": {
+        "title": "Ein Abend-Denker",
+        "body": "Die meisten Erinnerungen kamen gegen {hour}:00, wenn der Tag ausklingt."
+      }
+    },
+    "agentLead": "Dein Top-Coding-Agent",
+    "agentBody": "{count, plural, one {# Erinnerung} other {# Erinnerungen}} gemeinsam geschaffen.",
+    "beliefLead": "Worin sich dein Gedächtnis am sichersten ist",
+    "beliefBody": "Gestützt auf {count, plural, one {# Fakt} other {# Fakten}}.",
+    "firstLead": "Wo alles begann",
+    "documents": "{count, plural, one {Dokument} other {Dokumente}}",
+    "agentShort": "Top-Agent",
+    "shareTitle": "Deine Karte, bereit zum Posten",
+    "download": "Herunterladen",
+    "postOnX": "Auf X posten",
+    "postOnLinkedIn": "Auf LinkedIn posten",
+    "shareMore": "Mehr…",
+    "postHintCopied": "Karte kopiert. Drück {keys} in deinem Post, um sie einzufügen.",
+    "postHintCopiedTouch": "Karte kopiert. Tippe lange in deinen Post und wähle Einfügen.",
+    "postHintDownloaded": "Karte heruntergeladen. Hänge sie an deinen Post an.",
+    "postHintBlocked": "Dein Browser hat den neuen Tab blockiert. Erlaube Pop-ups für diese Seite und versuch es noch einmal.",
+    "postText": "Mein {year} in Erinnerungen: {count, plural, one {# Erinnerung} other {# Erinnerungen}} mit Hindsight.",
+    "pill": "Wrapped {year}",
+    "cardTagline": "Mein Jahr in Erinnerungen",
+    "observations": "{count, plural, one {Beobachtung} other {Beobachtungen}}",
+    "peakAt": "Spitze um {hour}:00",
+    "busiestOn": "{count, plural, one {Erinnerung} other {Erinnerungen}} am {date}",
+    "introBanks": "{count, plural, one {Über # Bank} other {Über # Banks}}",
+    "banksLead": "Dein Gedächtnis lebte in",
+    "banksTitle": "{count, plural, one {Bank} other {Banks}}",
+    "memoriesCount": "{count, plural, one {# Erinnerung} other {# Erinnerungen}}"
   }
 }

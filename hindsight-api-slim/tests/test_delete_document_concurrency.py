@@ -1,4 +1,4 @@
-"""Schedule real SQL interleavings through the engine's delete methods (#4251).
+"""Schedule real SQL interleavings through the engine's delete and tag-update methods (#4251).
 
 The LLM cannot prescribe exact co-source IDs or transaction interleavings, so seed
 that internal state directly. Only authentication and post-commit background work
@@ -165,6 +165,24 @@ async def test_document_mutation_and_relink_preserve_queue(
     relinking, release = asyncio.Event(), asyncio.Event()
     ops_type = type(worker._backend.ops)
     original_finish = ops_type.finish_graph_maintenance_batch
+    original_claim = ops_type.claim_graph_maintenance_batch
+
+    async def claim_once(
+        ops: DataAccessOps,
+        conn: DatabaseConnection,
+        table: str,
+        bank_id: str,
+        limit: int,
+        claimed_at: datetime,
+        stale_before: datetime,
+    ) -> list[str]:
+        # End the pass after the paused batch. relink_pass loops until a claim
+        # comes back empty, so a second claim that ran after the mutation's
+        # commit would legitimately take b again and drain it, leaving the
+        # queue empty or not by scheduling alone (#6916, #7128).
+        if bank_id == bank and relinking.is_set():
+            return []
+        return await original_claim(ops, conn, table, bank_id, limit, claimed_at, stale_before)
 
     async def pause_finish(
         ops: DataAccessOps,
@@ -200,6 +218,7 @@ async def test_document_mutation_and_relink_preserve_queue(
                 )
 
     monkeypatch.setattr(ops_type, "finish_graph_maintenance_batch", pause_finish)
+    monkeypatch.setattr(ops_type, "claim_graph_maintenance_batch", claim_once)
     worker_task = asyncio.create_task(
         relink_pass(backend=worker._backend, fq_table=fq_store_table, bank_id=bank, config=None)
     )
@@ -238,6 +257,7 @@ async def test_document_mutation_and_relink_preserve_queue(
         )
         assert [row["unit_id"] for row in queued] == [units["b"]]
         monkeypatch.setattr(ops_type, "finish_graph_maintenance_batch", original_finish)
+        monkeypatch.setattr(ops_type, "claim_graph_maintenance_batch", original_claim)
         await relink_pass(backend=worker._backend, fq_table=fq_store_table, bank_id=bank, config=None)
         assert not await race.setup.fetchval(
             "SELECT EXISTS(SELECT 1 FROM graph_maintenance_queue WHERE bank_id=$1)",
@@ -520,3 +540,180 @@ async def test_document_delete_redoes_its_transaction_after_losing_a_deadlock(de
     result = await engine.delete_document("a", race.banks[0], request_context=request_context)
     assert result == {"document_deleted": 1, "memory_units_deleted": 1}
     assert await engine.get_document("a", race.banks[0], request_context=request_context) is None
+
+
+def hold_retag_after_its_own_units(
+    monkeypatch: pytest.MonkeyPatch, bank: str, document_id: str, paused: asyncio.Event, release: asyncio.Event
+) -> None:
+    """Pause a tag update of ``document_id`` once it has written its own units, before the observations."""
+    execute = PostgresConnection.execute
+
+    async def pause_after_own_units(conn, query, *args, **kwargs):
+        result = await execute(conn, query, *args, **kwargs)
+        if "SET tags = $1, updated_at = now() WHERE document_id = $2" in query and args[1:] == (document_id, bank):
+            paused.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(PostgresConnection, "execute", pause_after_own_units)
+
+
+async def mark_sources_consolidated(race: DeleteRace, bank: str) -> None:
+    # The fixture's facts were never stamped; a retag's requeue is only observable on ones that were.
+    await race.setup.execute(
+        "UPDATE memory_units SET consolidated_at = now() WHERE bank_id=$1 AND fact_type='world'", bank
+    )
+
+
+async def test_tag_updates_of_documents_sharing_an_observation_both_complete(
+    delete_race: DeleteRace, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches the retag deadlock (#6653): each tag update wrote its own document's units and then
+    # reached for the shared observation and the other document's unit, so two of them held
+    # what the other wrote next and Postgres killed one with "deadlock detected".
+    race = delete_race
+    first, second = race.engines
+    bank = race.banks[0]
+    await mark_sources_consolidated(race, bank)
+    paused, release = asyncio.Event(), asyncio.Event()
+    hold_retag_after_its_own_units(monkeypatch, bank, "a", paused, release)
+    tasks = [asyncio.create_task(first.update_document("a", bank, tags=["team-a"], request_context=request_context))]
+    try:
+        await asyncio.wait_for(paused.wait(), STEP_TIMEOUT)
+        tasks.append(
+            asyncio.create_task(second.update_document("b", bank, tags=["team-b"], request_context=request_context))
+        )
+        await wait_for_lock(race)
+    finally:
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 20)
+    assert results == [True, True], [getattr(r, "detail", r) for r in results]
+    units = await first.list_memory_units(bank, request_context=request_context)
+    assert {(u["document_id"], u["fact_type"], tuple(u["tags"])) for u in units["items"]} == {
+        ("a", "world", ("team-a",)),
+        ("b", "world", ("team-b",)),
+    }
+    pending = await first.list_memory_units(bank, consolidation_state="pending", request_context=request_context)
+    assert {u["document_id"] for u in pending["items"]} == {"a", "b"}
+
+
+async def test_tag_update_and_delete_of_documents_sharing_an_observation_both_complete(
+    delete_race: DeleteRace, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches the same cycle against a document delete: the delete's sweep locks the shared
+    # rows in id order, and a tag update holding its own unit while reaching for the rest
+    # deadlocked with it.
+    race = delete_race
+    first, second = race.engines
+    bank = race.banks[0]
+    await mark_sources_consolidated(race, bank)
+    # The sweep takes its locks in id order, so it only holds something the tag update needs
+    # when the retagged document's unit is not the first id. Which document that is depends on
+    # the fixture's random ids, an internal precondition the public API cannot arrange.
+    by_id = await race.setup.fetch(
+        "SELECT document_id FROM memory_units WHERE bank_id=$1 AND fact_type='world' ORDER BY id", bank
+    )
+    deleted, retagged = (row["document_id"] for row in by_id)
+    # Postgres aborts whichever side's deadlock check fires first. Released at once, that is the
+    # delete, which redoes its transaction and returns as if nothing happened (#6283); a delete
+    # that waited longer than deadlock_timeout leaves the tag update to fail instead. Record the
+    # delete's lost deadlocks so the cycle fails this test whichever side pays for it.
+    lost: list[asyncpg.DeadlockDetectedError] = []
+    sweep = second._delete_stale_observations_for_memories
+
+    async def record_lost_deadlock(conn, bank_id, fact_ids):
+        try:
+            return await sweep(conn, bank_id, fact_ids)
+        except asyncpg.DeadlockDetectedError as e:
+            lost.append(e)
+            raise
+
+    second._delete_stale_observations_for_memories = record_lost_deadlock
+    paused, release = asyncio.Event(), asyncio.Event()
+    hold_retag_after_its_own_units(monkeypatch, bank, retagged, paused, release)
+    tasks = [asyncio.create_task(first.update_document(retagged, bank, tags=["team"], request_context=request_context))]
+    try:
+        await asyncio.wait_for(paused.wait(), STEP_TIMEOUT)
+        tasks.append(asyncio.create_task(second.delete_document(deleted, bank, request_context=request_context)))
+        await wait_for_lock(race)
+    finally:
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 20)
+    assert [e.detail for e in lost] == []
+    assert results == [True, {"document_deleted": 1, "memory_units_deleted": 1}], [
+        getattr(r, "detail", r) for r in results
+    ]
+    assert await first.get_document(deleted, bank, request_context=request_context) is None
+    units = await first.list_memory_units(bank, request_context=request_context)
+    assert [(u["document_id"], u["fact_type"], u["tags"]) for u in units["items"]] == [(retagged, "world", ["team"])]
+    pending = await first.list_memory_units(bank, consolidation_state="pending", request_context=request_context)
+    assert [u["document_id"] for u in pending["items"]] == [retagged]
+
+
+async def test_tag_update_drops_the_deleted_observations_history(
+    delete_race: DeleteRace, request_context: RequestContext
+) -> None:
+    # Catches the tag update's own copy of the observation sweep (#6653): it deleted the
+    # observation but left its history rows, which no longer cascade from memory_units.
+    race = delete_race
+    first = race.engines[0]
+    bank = race.banks[0]
+    obs_id = await race.setup.fetchval("SELECT id FROM memory_units WHERE bank_id=$1 AND fact_type='observation'", bank)
+    await race.setup.execute(
+        "INSERT INTO observation_history (observation_id, bank_id, content, changed_at) "
+        "VALUES ($1, $2, '{}'::jsonb, now())",
+        obs_id,
+        bank,
+    )
+    assert await first.update_document("a", bank, tags=["team-a"], request_context=request_context) is True
+    units = await first.list_memory_units(bank, request_context=request_context)
+    assert [u["fact_type"] for u in units["items"]] == ["world", "world"]
+    # Raw SQL: the engine's history read needs the observation itself, which is gone by now.
+    assert await race.setup.fetchval("SELECT count(*) FROM observation_history WHERE observation_id=$1", obs_id) == 0
+
+
+async def test_tag_update_and_invalidate_of_its_own_memory_both_complete(
+    delete_race: DeleteRace, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Catches #6670: the tag update held its document row FOR UPDATE, which blocks the FOR KEY
+    # SHARE the invalidate's archive insert takes on that row for its foreign key, while the
+    # invalidate held the memory the tag update writes next. Postgres killed one of them.
+    race = delete_race
+    first, second = race.engines
+    bank = race.banks[0]
+    unit_id = await race.setup.fetchval("SELECT id FROM memory_units WHERE bank_id=$1 AND document_id='a'", bank)
+    # The fixture's bare engine has no resolver; the curation path only clears it on the way out.
+    second.entity_resolver = SimpleNamespace(discard_pending_stats=lambda: None)
+    paused, release = asyncio.Event(), asyncio.Event()
+    fetchrow = PostgresConnection.fetchrow
+
+    async def pause_after_document_lock(conn, query, *args, **kwargs):
+        result = await fetchrow(conn, query, *args, **kwargs)
+        if query.startswith("SELECT tags FROM") and "UPDATE" in query and args == ("a", bank):
+            paused.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(PostgresConnection, "fetchrow", pause_after_document_lock)
+    tasks = [asyncio.create_task(first.update_document("a", bank, tags=["team-a"], request_context=request_context))]
+    try:
+        await asyncio.wait_for(paused.wait(), STEP_TIMEOUT)
+        tasks.append(
+            asyncio.create_task(
+                second.update_memory_unit(
+                    bank, str(unit_id), state="invalidated", reason="wrong", request_context=request_context
+                )
+            )
+        )
+        # The invalidate must finish while the tag update still holds its document row.
+        await asyncio.wait_for(asyncio.shield(tasks[1]), STEP_TIMEOUT)
+    finally:
+        release.set()
+        results = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 20)
+    assert results[0] is True and not isinstance(results[1], BaseException), [repr(r) for r in results]
+    document = await first.get_document("a", bank, request_context=request_context)
+    assert document is not None and document["tags"] == ["team-a"]
+    archived = await first.list_memory_units(bank, state="invalidated", request_context=request_context)
+    assert [u["id"] for u in archived["items"]] == [str(unit_id)]
+    live = await first.list_memory_units(bank, document_id="a", request_context=request_context)
+    assert live["items"] == []

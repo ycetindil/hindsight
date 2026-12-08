@@ -5,6 +5,9 @@ The model writes one entry per new fact and names each observation it repeats, c
 model's own verdicts decide, the code only reads them — and what the prompt is shown.
 """
 
+import json
+import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -20,6 +23,7 @@ from hindsight_api.engine.consolidation.consolidator import (
 )
 from hindsight_api.engine.consolidation.prompts import build_consolidation_system_prompt
 from hindsight_api.engine.response_models import LLMCallResult
+from hindsight_api.engine.structured_output import strict_json_schema
 
 POOL = {"o-port": "ledger-sink listens on port 8444.", "o-fav": "The user's favorite framework is Svelte."}
 
@@ -304,6 +308,33 @@ def test_the_schema_pins_ids_and_verdicts() -> None:
         assert value in schema
 
 
+def _missing_required(node: Any, schema: dict[str, Any], defs: dict[str, Any], path: str = "$") -> list[str]:
+    """Every key the strict schema requires that ``node`` leaves out."""
+    if "$ref" in schema:
+        schema = defs[schema["$ref"].rsplit("/", 1)[-1]]
+    if isinstance(node, list):
+        item = schema.get("items", {})
+        return [m for i, v in enumerate(node) for m in _missing_required(v, item, defs, f"{path}[{i}]")]
+    if not isinstance(node, dict):
+        return []
+    missing = [f"{path}.{key}" for key in schema.get("required", []) if key not in node]
+    for key, value in node.items():
+        if key in schema.get("properties", {}):
+            missing += _missing_required(value, schema["properties"][key], defs, f"{path}.{key}")
+    return missing
+
+
+def test_the_prompt_example_is_a_valid_strict_answer() -> None:
+    # Under strict mode every field is required; an example (or a rule) that leaves one out tells a
+    # small model to do what the grammar forbids, and it pads whitespace up to the token cap (#6752).
+    schema = strict_json_schema(_build_fact_response_model(["F1", "F2", "F3", "F4", "F5", "F6"]))
+    prompt = build_consolidation_system_prompt()
+    match = re.search(r"Output:\n\n(\{.*?\n\"deletes\": \[\]\})", prompt, re.S)
+    assert match is not None
+    assert _missing_required(json.loads(match.group(1)), schema, schema.get("$defs", {})) == []
+    assert "Leave it out" not in prompt
+
+
 def test_a_chatter_skip_settles_a_fact_no_action_cites() -> None:
     result = _BatchLLMResult(
         creates=[_CreateAction(text="Pages go to #oncall.", source_fact_ids=["f2"])],
@@ -398,6 +429,57 @@ async def test_the_prompt_uses_short_ids_oldest_first_and_marks_later_observatio
     assert 'Write no `new` sentences (set `adds` to "no")' in user
 
 
+async def test_an_earlier_state_note_is_dated_in_the_bank_zone() -> None:
+    """#6978: the note's date is read again in the next prompt, under "local time in <zone>".
+    23:30 UTC on 9 Nov is 00:30 on 10 Nov in Berlin, which is what the prompt shows."""
+    pool = [
+        SimpleNamespace(
+            id="o-deploy",
+            text="The team deploys on Thursdays.",
+            occurred_start=None,
+            occurred_end=None,
+            mentioned_at=datetime(2026, 11, 20, 9, 0, tzinfo=timezone.utc),
+            source_fact_ids=[],
+        )
+    ]
+    sent: dict[str, Any] = {}
+
+    class _LLM:
+        async def call(self, **kwargs: Any) -> Any:
+            sent.update(kwargs)
+            answer = {
+                "facts": [
+                    {
+                        "fact_id": "F1",
+                        "kind": "lasting",
+                        "existing": [{"observation_id": "O1", "effect": "changes", "text": ""}],
+                        "adds": "no",
+                    }
+                ]
+            }
+            return LLMCallResult(content=kwargs["response_format"].model_validate(answer))
+
+    config = SimpleNamespace(
+        llm_output_language=None,
+        observations_mission=None,
+        consolidation_max_attempts=1,
+        consolidation_llm_max_retries=None,
+        llm_temperature_consolidation=0.0,
+        llm_strict_schema_consolidation=False,
+        consolidation_max_completion_tokens=None,
+        default_timezone="Europe/Berlin",
+    )
+    stated = datetime(2026, 11, 9, 23, 30, tzinfo=timezone.utc)
+    memories = [{"id": "f-old", "text": "The team deploys on Tuesdays.", "mentioned_at": stated}]
+    result = await _consolidate_batch_with_llm(_LLM(), memories, pool, {}, config, closest={"f-old": ["o-deploy"]})
+
+    user = sent["messages"][-1]["content"]
+    assert "[F1] The team deploys on Tuesdays. (mentioned_at=2026-11-10T00:30+01:00)" in user
+    assert [u.text for u in result.updates] == [
+        "The team deploys on Thursdays. (2026-11-10 00:30: The team deploys on Tuesdays.)"
+    ]
+
+
 async def test_a_reply_in_the_wrong_shape_is_asked_again_with_its_errors() -> None:
     """Two JSON values back to back parse as a list (#5572): the model is told so, once, and the
     second answer is used. The first request stays the prefix of the second."""
@@ -430,3 +512,111 @@ async def test_a_reply_in_the_wrong_shape_is_asked_again_with_its_errors() -> No
     assert second["messages"][:2] == first["messages"]
     assert second["messages"][2]["role"] == "assistant"
     assert "(top level)" in second["messages"][3]["content"]
+
+
+def test_a_newer_change_with_no_text_writes_nothing_while_an_older_one_is_the_earlier_state() -> None:
+    """#6957: a newer fact that "changes" an observation but leaves ``text`` empty must not turn
+    into an update carrying the old text — that counted the correction applied while the
+    observation stayed stale. Empty text from an older fact is the earlier-state answer."""
+    actions = _actions(
+        _answer(
+            {"fact_id": "f1", "kind": "lasting", "existing": [_change("o-port", "changes")], "adds": "no"},
+            {"fact_id": "f2", "kind": "lasting", "existing": [_change("o-fav", "changes")], "adds": "no"},
+        ),
+        later={("f2", "o-fav")},
+    )
+    assert [(u.observation_id, u.text) for u in actions.updates] == [
+        ("o-fav", "The user's favorite framework is Svelte. (f2: Fact f2 says so)")
+    ]
+
+
+@dataclass
+class _LaunchRun:
+    result: _BatchLLMResult
+    calls: list[dict[str, Any]]
+
+
+async def _launch_batch(replies: list[dict[str, Any]]) -> _LaunchRun:
+    """Two facts against one observation stated on day 20: F1 (day 10) is older than it, F2
+    (day 25) newer. Each LLM call answers with the next of ``replies``."""
+
+    def at(day: int) -> datetime:
+        return datetime(2026, 11, day, tzinfo=timezone.utc)
+
+    calls: list[dict[str, Any]] = []
+
+    class _LLM:
+        async def call(self, **kwargs: Any) -> Any:
+            calls.append(kwargs)
+            return LLMCallResult(content=kwargs["response_format"].model_validate(replies[len(calls) - 1]))
+
+    config = SimpleNamespace(
+        llm_output_language=None,
+        observations_mission=None,
+        consolidation_max_attempts=1,
+        consolidation_llm_max_retries=None,
+        llm_temperature_consolidation=0.0,
+        llm_strict_schema_consolidation=False,
+        consolidation_max_completion_tokens=None,
+    )
+    pool = [
+        SimpleNamespace(
+            id="o-launch",
+            text="The Cedar launch is on 3 December.",
+            occurred_start=None,
+            occurred_end=None,
+            mentioned_at=at(20),
+            source_fact_ids=[],
+        )
+    ]
+    memories = [
+        {"id": "f-old", "text": "The launch was planned for 1 December.", "mentioned_at": at(10)},
+        {"id": "f-new", "text": "The launch moved to 10 December.", "mentioned_at": at(25)},
+    ]
+    result = await _consolidate_batch_with_llm(_LLM(), memories, pool, {}, config, closest={"f-old": ["o-launch"]})
+    return _LaunchRun(result=result, calls=calls)
+
+
+def _launch_reply(new_text: str | None) -> dict[str, Any]:
+    """F1 changes O1 with empty text (older: the earlier-state answer); F2, when ``new_text`` is
+    not None, changes it with ``new_text``."""
+    facts = [{"fact_id": "F1", "kind": "lasting", "existing": [{"observation_id": "O1", "effect": "changes"}]}]
+    if new_text is not None:
+        change = {"observation_id": "O1", "effect": "changes", "text": new_text}
+        facts.append({"fact_id": "F2", "kind": "lasting", "existing": [change]})
+    return {"facts": facts}
+
+
+async def test_a_newer_change_with_no_text_is_asked_again() -> None:
+    """#6957: the blank correction is named back to the model and its second answer is written.
+    The older fact's blank text is its earlier state, not part of the complaint."""
+    run = await _launch_batch([_launch_reply(""), _launch_reply("The Cedar launch is on 10 December.")])
+
+    assert not run.result.failed
+    # The newer value replaces the older fact's note; both facts stay cited.
+    assert [(u.text, sorted(u.source_fact_ids)) for u in run.result.updates] == [
+        ("The Cedar launch is on 10 December.", ["f-new", "f-old"])
+    ]
+    first, second = run.calls
+    assert second["messages"][:2] == first["messages"]
+    complaint = second["messages"][3]["content"]
+    assert "fact F2, observation O1: effect is 'changes' but text is empty" in complaint
+    assert "fact F1" not in complaint
+
+
+async def test_a_newer_change_left_blank_twice_fails_the_batch() -> None:
+    """Still blank when asked again: the batch fails (and is bisected) instead of counting the
+    correction applied with the old text."""
+    run = await _launch_batch([_launch_reply(""), _launch_reply("")])
+
+    assert run.result.failed
+    assert len(run.calls) == 2
+
+
+async def test_an_older_fact_left_blank_is_not_asked_again() -> None:
+    run = await _launch_batch([_launch_reply(None)])
+
+    assert len(run.calls) == 1
+    assert [u.text for u in run.result.updates] == [
+        "The Cedar launch is on 3 December. (2026-11-10 00:00: The launch was planned for 1 December.)"
+    ]

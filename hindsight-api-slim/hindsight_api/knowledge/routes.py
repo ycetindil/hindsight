@@ -6,9 +6,10 @@ import base64
 import binascii
 import json
 import mimetypes
+import uuid
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import quote
 
 import aiohttp
@@ -16,10 +17,14 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..api.admission import admit_for
+from ..api.content_disposition import content_disposition
 from ..config import get_config
 from ..engine.aiohttp_session import UpstreamHTTPError
+from ..engine.search.tags import TagGroup, TagsMatch
 from ..extensions.operation_validator import OperationValidationError
 from ..models import RequestContext
+from ..pagination import TRIM_TO_PAGE, trim_to
 from .bank_config import KnowledgeBankOverrides, KnowledgeBankSettings
 from .service import (
     IngestItem,
@@ -88,7 +93,7 @@ class KnowledgeDeletedResponse(BaseModel):
 
 _STRATEGY_FIELD = Field(
     default=None,
-    description="Ingestion strategy for this item (one of the server's `HINDSIGHT_API_INGEST_STRATEGIES`). Omit "
+    description="Ingestion strategy for this item (one of the server's `HINDSIGHT_API_KB_INGEST_STRATEGIES`). Omit "
     "it and the server's default applies. A file whose type the strategy does not map is chunked as it is.",
 )
 
@@ -209,17 +214,50 @@ class KnowledgeSearchRequest(BaseModel):
         "text hit with the passages around it joined into its `text`, as many as fit; the rest of the budget widens the "
         "best hits' context. An image, page or clip costs a small fixed amount plus its text.",
     )
-    tags: list[str] | None = None
-    tags_match: Literal["any", "all"] = Field(default="any", title="Knowledge Tags Match")
+    tags: list[str] | None = Field(
+        default=None, description="Filter by document tags, matched as memory-bank recall matches memory tags."
+    )
+    tags_match: TagsMatch = Field(
+        default="any",
+        description="How to match tags: 'any' (OR, includes untagged), 'all' (AND, includes untagged), "
+        "'any_strict' (OR, excludes untagged), 'all_strict' (AND, excludes untagged), "
+        "'exact' (set-equality, excludes untagged). With 'exact' and no tags (or []), only untagged documents match.",
+    )
+    tag_groups: list[TagGroup] | None = Field(
+        default=None,
+        description="Compound tag filter using boolean groups, as memory-bank recall takes it. Groups in the list "
+        "are AND-ed. Each group is a leaf {tags, match} or compound {and: [...]}, {or: [...]}, {not: ...}. A leaf "
+        "may set resolve='fuzzy' to match its tags against this bank's document tags by trigram similarity.",
+    )
     document_ids: list[str] | None = None
     media_types: list[Literal["document", "image", "audio", "video", "text"]] | None = Field(
         default=None, title="Knowledge Media Types"
+    )
+    enable_reranking: bool | None = Field(
+        default=None,
+        description="false keeps the search's own order; true reranks the best hits when the server has a "
+        "knowledge reranker (HINDSIGHT_API_KB_RERANKER_URL); without one, true does nothing. Unset follows the "
+        "server's HINDSIGHT_API_KB_ENABLE_RERANKING (default true).",
     )
     trace: bool = Field(
         default=False,
         description="Also return how the search ranked and what the token budget kept: every ranked "
         "candidate with its score step by step, the keyword words and their weights, and each phase's time.",
     )
+
+
+class KnowledgeTagItem(BaseModel):
+    tag: str
+    count: int = Field(description="How many of the bank's documents carry this tag")
+
+
+class KnowledgeTagsResponse(BaseModel):
+    """One page of a knowledge bank's document tags, most used first (as memory-bank `list_tags`)."""
+
+    items: list[KnowledgeTagItem]
+    total: int = Field(description="Distinct tags matching `q`, past this page too")
+    limit: int
+    offset: int
 
 
 class KnowledgeSearchResult(KnowledgePassageResponse):
@@ -242,13 +280,16 @@ class KnowledgeSearchTraceHit(BaseModel):
     document_id: str
     filename: str | None
     index: int
-    media_type: str
+    media_type: Literal["document", "image", "audio", "video", "text"] = Field(title="Knowledge Media Type")
     page: int | None = None
     start_ms: int | None = None
     end_ms: int | None = None
     snippet: str | None = Field(default=None, description="The start of the passage's own text")
     score: float = Field(description="The final score it was ranked by; comparable within this search only")
-    found_by: list[str] = Field(description="The candidate searches that found it: vector, extra_vectors, keyword")
+    found_by: list[str] = Field(
+        description="The candidate searches that found it: vector, extra_vectors, keyword, document "
+        "(a text passage of one of the best documents)"
+    )
     similarity: float = Field(description="Cosine similarity of the query and the passage's main vector")
     roles: dict[str, float] = Field(
         description="Best similarity of each extra vector (band, page_text, unit, sentence)"
@@ -256,7 +297,6 @@ class KnowledgeSearchTraceHit(BaseModel):
     passage_score: float = Field(description="The similarity with the extra vectors mixed in")
     with_document: float = Field(description="Averaged with its document's best passage score")
     keyword: float = Field(description="Keyword score: the summed IDF of the query words it contains")
-    reference_page: bool = Field(description="Read as a reference list, and pushed down")
 
 
 class KnowledgeTraceArmHit(BaseModel):
@@ -298,9 +338,11 @@ class KnowledgeSearchTrace(BaseModel):
     keyword_weight: float = Field(description="The keyword score's share of the final score")
     keyword_terms: dict[str, float] = Field(
         description="Each query word the keyword search used, with its IDF; a word less than half as rare (IDF) "
-        "as the query's rarest word is left out"
+        "as the query's rarest word is left out, unless its IDF reaches 2 (in under ~13% of the bank's passages)"
     )
-    timings_ms: dict[str, float] = Field(description="Each phase's time: open_bank, embed, store.search, context")
+    timings_ms: dict[str, float] = Field(
+        description="Each phase's time: open_bank, embed, store.search (and its store.* parts), rerank, context"
+    )
     candidate_searches: list[KnowledgeTraceArm] = Field(description="Step 1: each candidate search's own list")
     hits: list[KnowledgeSearchTraceHit] = Field(description="Steps 2-3: every candidate scored, best first")
     budget_steps: list[KnowledgeTraceBudgetStep] = Field(description="Step 4: how max_tokens was filled, in order")
@@ -419,7 +461,6 @@ def trace_response(body: KnowledgeSearchRequest, trace: SearchTrace, returned: l
                 passage_score=explain.passage_score if explain else h.score,
                 with_document=explain.with_document if explain else h.score,
                 keyword=explain.keyword if explain else 0.0,
-                reference_page=explain.reference_page if explain else False,
             )
         )
     return KnowledgeSearchTrace(
@@ -503,7 +544,7 @@ def _http_error(exc: Exception) -> HTTPException:
 def _content_disposition(filename: str | None) -> dict[str, str]:
     if not filename:
         return {}
-    return {"Content-Disposition": f"inline; filename*=UTF-8''{quote(filename)}"}
+    return {"Content-Disposition": content_disposition("inline", filename)}
 
 
 # --- router ---------------------------------------------------------------------------------
@@ -512,7 +553,7 @@ def _content_disposition(filename: str | None) -> dict[str, str]:
 def _require_enabled() -> None:
     # Checked per request rather than at mount time, so a test (or an operator) can flip the flag
     # without rebuilding the app; with it off the server answers as if the routes did not exist.
-    if not get_config().enable_knowledge_banks:
+    if not get_config().enable_kb:
         raise HTTPException(status_code=404, detail="Not Found")
 
 
@@ -527,13 +568,10 @@ def _require_config_writes() -> None:
 
 
 def build_router(get_request_context: Callable[..., RequestContext]) -> APIRouter:
-    # Out of the OpenAPI spec while knowledge banks are a hidden feature: no generated client,
-    # CLI command or API reference page names them. Back in the spec at launch.
     router = APIRouter(
         prefix=PREFIX,
         tags=["Knowledge Banks"],
         dependencies=[Depends(_require_enabled)],
-        include_in_schema=False,
     )
 
     def service(request: Request) -> KnowledgeService:
@@ -561,7 +599,13 @@ def build_router(get_request_context: Callable[..., RequestContext]) -> APIRoute
     )
     async def list_banks(
         request: Request,
-        limit: int = Query(default=100, ge=0),
+        limit: Annotated[
+            int,
+            Query(
+                ge=0, description="Maximum number of knowledge banks to return. Values above 1000 are trimmed to 1000."
+            ),
+            TRIM_TO_PAGE,
+        ] = 100,
         offset: int = Query(default=0, ge=0),
         q: str | None = Query(default=None, description="Part of the bank id, case-insensitive"),
         rc: RequestContext = Depends(get_request_context),
@@ -689,7 +733,8 @@ def build_router(get_request_context: Callable[..., RequestContext]) -> APIRoute
         status_code=202,
         summary="Ingest files (PDF, images, audio, video, text, Office)",
         description="Each file becomes one document, chunked into passages (or pre-processed first by the "
-        "extension its ingestion strategy maps its type to) and embedded in the background. Poll the operation, or the document's status, to "
+        "extension its ingestion strategy maps its type to) and embedded in the background. Poll the operation "
+        "(GET /v1/default/knowledge-banks/{bank_id}/operations/{operation_id}), or the document's status, to "
         "know when it is searchable.",
         operation_id="ingest_knowledge_files",
     )
@@ -715,7 +760,9 @@ def build_router(get_request_context: Callable[..., RequestContext]) -> APIRoute
             opts = parsed.files[i] if parsed.files else KnowledgeIngestFileOptions()
             items.append(
                 IngestItem(
-                    data=await upload.read(),
+                    # Not read: Starlette spooled it to disk, and the service reads it from there in pieces.
+                    data=b"",
+                    file=upload.file,
                     filename=upload.filename,
                     content_type=_content_type(upload),
                     document_id=opts.document_id,
@@ -773,7 +820,11 @@ def build_router(get_request_context: Callable[..., RequestContext]) -> APIRoute
     async def list_documents(
         bank_id: str,
         request: Request,
-        limit: int = Query(default=50, ge=1, le=500),
+        limit: Annotated[
+            int,
+            Query(ge=1, description="Maximum number of documents to return. Values above 500 are trimmed to 500."),
+            trim_to(500),
+        ] = 50,
         offset: int = Query(default=0, ge=0),
         q: str | None = Query(default=None, description="Substring of the id or filename."),
         status: str | None = Query(default=None),
@@ -791,8 +842,45 @@ def build_router(get_request_context: Callable[..., RequestContext]) -> APIRoute
             documents=[document_response(bank_id, d) for d in page.documents], total=page.total
         )
 
+    # Document ids may contain "/" (#6910), so they use the :path converter like the memory-bank
+    # document routes (#92). The suffixed routes go first: the bare GET would otherwise swallow
+    # ".../file" and ".../passages/{index}/media" into the id.
     @router.get(
-        "/{bank_id}/documents/{document_id}",
+        "/{bank_id}/documents/{document_id:path}/file",
+        summary="Download a document's original file",
+        operation_id="get_knowledge_document_file",
+        response_class=StreamingResponse,
+    )
+    async def get_file(
+        bank_id: str, document_id: str, request: Request, rc: RequestContext = Depends(get_request_context)
+    ) -> StreamingResponse:
+        try:
+            opened = await service(request).open_file(bank_id, document_id, rc)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+        return StreamingResponse(
+            opened.stream, media_type=opened.content_type, headers=_content_disposition(opened.filename)
+        )
+
+    @router.get(
+        "/{bank_id}/documents/{document_id:path}/passages/{index}/media",
+        summary="Stream a passage's media (page image, image, audio or video window)",
+        operation_id="get_knowledge_passage_media",
+        response_class=StreamingResponse,
+    )
+    async def get_passage_media(
+        bank_id: str, document_id: str, index: int, request: Request, rc: RequestContext = Depends(get_request_context)
+    ) -> StreamingResponse:
+        try:
+            opened = await service(request).open_passage_media(bank_id, document_id, index, rc)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+        return StreamingResponse(
+            opened.stream, media_type=opened.content_type, headers={"Cache-Control": "private, max-age=3600"}
+        )
+
+    @router.get(
+        "/{bank_id}/documents/{document_id:path}",
         response_model=KnowledgeDocumentDetailResponse,
         summary="Get a document and its passages",
         operation_id="get_knowledge_document",
@@ -810,7 +898,7 @@ def build_router(get_request_context: Callable[..., RequestContext]) -> APIRoute
         )
 
     @router.delete(
-        "/{bank_id}/documents/{document_id}",
+        "/{bank_id}/documents/{document_id:path}",
         response_model=KnowledgeDeletedResponse,
         summary="Delete a document",
         operation_id="delete_knowledge_document",
@@ -824,38 +912,160 @@ def build_router(get_request_context: Callable[..., RequestContext]) -> APIRoute
             raise _http_error(exc) from exc
         return KnowledgeDeletedResponse()
 
-    @router.get(
-        "/{bank_id}/documents/{document_id}/file",
-        summary="Download a document's original file",
-        operation_id="get_knowledge_document_file",
-        response_class=StreamingResponse,
+    # --- background jobs: a knowledge bank's own, since /v1/default/banks/{bank_id}/operations is
+    # memory banks only. Same job table, engine code and response shapes as the memory routes.
+    from ..api.http import (
+        CancelOperationResponse,
+        DeleteOperationResponse,
+        OperationResponse,
+        OperationsListResponse,
+        OperationStatusResponse,
+        RetryOperationResponse,
     )
-    async def get_file(
-        bank_id: str, document_id: str, request: Request, rc: RequestContext = Depends(get_request_context)
-    ) -> StreamingResponse:
+
+    def _operation_uuid(operation_id: str) -> None:
         try:
-            opened = await service(request).open_file(bank_id, document_id, rc)
+            uuid.UUID(operation_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"Invalid operation_id format: {operation_id}") from None
+
+    @router.get(
+        "/{bank_id}/operations",
+        response_model=OperationsListResponse,
+        summary="List a knowledge bank's background operations, most recent first",
+        operation_id="list_knowledge_bank_operations",
+    )
+    async def list_operations(
+        bank_id: str,
+        request: Request,
+        status: str | None = Query(
+            default=None, description="Filter by status: pending, processing, completed, failed, or cancelled"
+        ),
+        type: str | None = Query(default=None, description="Filter by operation type"),
+        limit: Annotated[
+            int,
+            Query(ge=1, description="Maximum number of operations to return. Values above 100 are trimmed to 100."),
+            trim_to(100),
+        ] = 20,
+        offset: int = Query(default=0, ge=0),
+        exclude_parents: bool = Query(default=False, description="Exclude parent batch operations from results"),
+        rc: RequestContext = Depends(get_request_context),
+    ) -> OperationsListResponse:
+        try:
+            result = await service(request).list_operations(
+                bank_id,
+                rc,
+                status=status,
+                task_type=type,
+                limit=limit,
+                offset=offset,
+                exclude_parents=exclude_parents,
+            )
         except Exception as exc:
             raise _http_error(exc) from exc
-        return StreamingResponse(
-            opened.stream, media_type=opened.content_type, headers=_content_disposition(opened.filename)
+        return OperationsListResponse(
+            bank_id=bank_id,
+            total=result["total"],
+            limit=limit,
+            offset=offset,
+            operations=[OperationResponse(**op) for op in result["operations"]],
         )
 
     @router.get(
-        "/{bank_id}/documents/{document_id}/passages/{index}/media",
-        summary="Stream a passage's media (page image, image, audio or video window)",
-        operation_id="get_knowledge_passage_media",
-        response_class=StreamingResponse,
+        "/{bank_id}/operations/{operation_id}",
+        response_model=OperationStatusResponse,
+        summary="Get a knowledge bank operation's status",
+        operation_id="get_knowledge_bank_operation",
     )
-    async def get_passage_media(
-        bank_id: str, document_id: str, index: int, request: Request, rc: RequestContext = Depends(get_request_context)
-    ) -> StreamingResponse:
+    async def get_operation(
+        bank_id: str,
+        operation_id: str,
+        request: Request,
+        include_payload: bool = Query(default=False, description="Include the raw task payload in the response."),
+        rc: RequestContext = Depends(get_request_context),
+    ) -> OperationStatusResponse:
+        _operation_uuid(operation_id)
         try:
-            opened = await service(request).open_passage_media(bank_id, document_id, index, rc)
+            result = await service(request).get_operation(bank_id, operation_id, rc, include_payload=include_payload)
         except Exception as exc:
             raise _http_error(exc) from exc
-        return StreamingResponse(
-            opened.stream, media_type=opened.content_type, headers={"Cache-Control": "private, max-age=3600"}
+        return OperationStatusResponse(**result)
+
+    @router.delete(
+        "/{bank_id}/operations/{operation_id}",
+        response_model=CancelOperationResponse,
+        summary="Cancel a pending or in-flight knowledge bank operation",
+        operation_id="cancel_knowledge_bank_operation",
+    )
+    async def cancel_operation(
+        bank_id: str, operation_id: str, request: Request, rc: RequestContext = Depends(get_request_context)
+    ) -> CancelOperationResponse:
+        _operation_uuid(operation_id)
+        try:
+            return CancelOperationResponse(**await service(request).cancel_operation(bank_id, operation_id, rc))
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @router.post(
+        "/{bank_id}/operations/{operation_id}/retry",
+        response_model=RetryOperationResponse,
+        summary="Retry a failed or cancelled knowledge bank operation",
+        operation_id="retry_knowledge_bank_operation",
+    )
+    async def retry_operation(
+        bank_id: str, operation_id: str, request: Request, rc: RequestContext = Depends(get_request_context)
+    ) -> RetryOperationResponse:
+        _operation_uuid(operation_id)
+        try:
+            return RetryOperationResponse(**await service(request).retry_operation(bank_id, operation_id, rc))
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @router.delete(
+        "/{bank_id}/operations/{operation_id}/delete",
+        response_model=DeleteOperationResponse,
+        summary="Delete a finished knowledge bank operation's record",
+        operation_id="delete_knowledge_bank_operation",
+    )
+    async def delete_operation(
+        bank_id: str, operation_id: str, request: Request, rc: RequestContext = Depends(get_request_context)
+    ) -> DeleteOperationResponse:
+        _operation_uuid(operation_id)
+        try:
+            return DeleteOperationResponse(**await service(request).delete_operation(bank_id, operation_id, rc))
+        except Exception as exc:
+            raise _http_error(exc) from exc
+
+    @router.get(
+        "/{bank_id}/tags",
+        response_model=KnowledgeTagsResponse,
+        summary="List a knowledge bank's document tags, with how many documents carry each",
+        operation_id="list_knowledge_bank_tags",
+    )
+    async def list_tags(
+        bank_id: str,
+        request: Request,
+        q: str | None = Query(
+            default=None,
+            description="Wildcard pattern to filter tags (e.g. 'team:*'). Use '*' as wildcard. Case-insensitive.",
+        ),
+        limit: Annotated[
+            int,
+            Query(ge=0, description="Maximum number of tags to return. Values above 1000 are trimmed to 1000."),
+            TRIM_TO_PAGE,
+        ] = 100,
+        offset: int = Query(default=0, ge=0),
+        rc: RequestContext = Depends(get_request_context),
+    ) -> KnowledgeTagsResponse:
+        try:
+            page = await service(request).list_tags(bank_id, rc, pattern=q, limit=limit, offset=offset)
+        except Exception as exc:
+            raise _http_error(exc) from exc
+        return KnowledgeTagsResponse(
+            items=[KnowledgeTagItem(tag=t.tag, count=t.documents) for t in page.tags],
+            total=page.total,
+            limit=limit,
+            offset=offset,
         )
 
     @router.post(
@@ -865,7 +1075,11 @@ def build_router(get_request_context: Callable[..., RequestContext]) -> APIRoute
         operation_id="search_knowledge_bank",
     )
     async def search(
-        bank_id: str, body: KnowledgeSearchRequest, request: Request, rc: RequestContext = Depends(get_request_context)
+        bank_id: str,
+        body: KnowledgeSearchRequest,
+        request: Request,
+        rc: RequestContext = Depends(get_request_context),
+        _admit: None = Depends(admit_for("kb_search")),
     ) -> KnowledgeSearchResponse:
         try:
             image = base64.b64decode(body.query_image, validate=True) if body.query_image else None
@@ -878,24 +1092,37 @@ def build_router(get_request_context: Callable[..., RequestContext]) -> APIRoute
         filters = SearchFilters(
             tags=body.tags,
             tags_match=body.tags_match,
+            tag_groups=body.tag_groups,
             document_ids=body.document_ids,
             media_types=list(body.media_types) if body.media_types else None,
         )
         trace = SearchTrace() if body.trace else None
+        # Imported here for the reason `_http_error` gives.
+        from ..api.http import run_task_cancellable_on_disconnect
+
         try:
-            hits = await service(request).search(
-                bank_id,
-                SearchRequest(
-                    query=body.query,
-                    query_image=image,
-                    query_video=video,
-                    filters=filters,
-                    max_tokens=body.max_tokens,
-                    budget=body.budget,
+            # A caller who hangs up stops the search (499) instead of leaving it to run.
+            hits = await run_task_cancellable_on_disconnect(
+                request,
+                service(request).search(
+                    bank_id,
+                    SearchRequest(
+                        query=body.query,
+                        query_image=image,
+                        query_video=video,
+                        filters=filters,
+                        max_tokens=body.max_tokens,
+                        budget=body.budget,
+                        enable_reranking=body.enable_reranking,
+                    ),
+                    rc,
+                    trace,
                 ),
-                rc,
-                trace,
+                operation="kb_search",
+                bank_id=bank_id,
             )
+        except HTTPException:
+            raise
         except Exception as exc:
             raise _http_error(exc) from exc
         return KnowledgeSearchResponse(

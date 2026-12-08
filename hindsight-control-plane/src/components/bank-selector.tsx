@@ -92,6 +92,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import { BANKS_PAGE_SIZE, type BankInfo } from "@/lib/bank-context";
+import { WrappedButton } from "./wrapped";
 
 function formatCompact(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
@@ -682,10 +683,10 @@ function BankSelectorInner({ kind = "memory", knowledgeBankId }: BankSelectorPro
             >
               <span className="truncate">
                 {/* On a knowledge page the page IS that bank, so the trigger names
-                        it, not whichever memory bank was picked last. */}
-                {kind === "knowledge"
-                  ? knowledgeBankId || tKb("select")
-                  : currentBankName || currentBank || tNavBank("select")}
+                        it, not whichever memory bank was picked last. The placeholder
+                        names no kind: the picker lists both kinds on every page. */}
+                {(kind === "knowledge" ? knowledgeBankId : currentBankName || currentBank) ||
+                  tNavBank("select")}
               </span>
               <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
             </Button>
@@ -993,13 +994,17 @@ function BankSelectorInner({ kind = "memory", knowledgeBankId }: BankSelectorPro
         {/* Spacer */}
         <div className="hidden sm:block flex-1" />
 
+        <div className="ml-auto sm:ml-0">
+          <WrappedButton />
+        </div>
+
         {/* Phones: GitHub, theme, language and logout fold into one menu. */}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
               variant="ghost"
               size="icon"
-              className="md:hidden h-9 w-9 shrink-0 ml-auto"
+              className="md:hidden h-9 w-9 shrink-0"
               aria-label={tNav("more")}
               title={tNav("more")}
             >
@@ -1138,7 +1143,7 @@ function BankSelectorInner({ kind = "memory", knowledgeBankId }: BankSelectorPro
                 </div>
                 {useTemplate && (
                   <a
-                    href="https://hindsight.vectorize.io/templates"
+                    href="https://hindsight.ai/oss/templates"
                     target="_blank"
                     rel="noopener noreferrer"
                     className="text-xs text-muted-foreground hover:text-foreground transition-colors"

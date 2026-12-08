@@ -48,7 +48,7 @@
     "darkMode": "切換到深色模式",
     "lightMode": "切換到淺色模式",
     "bank": {
-      "select": "選擇記憶庫...",
+      "select": "選擇庫...",
       "allBanks": "所有記憶庫",
       "search": "搜尋記憶庫...",
       "empty": "暫時沒有記憶庫。",
@@ -478,11 +478,14 @@
     "clientsTitle": "記憶庫",
     "clientsDescription": "成個記憶庫嘅設定：別名、時區，同埋應用程式同代理可以用到乜嘢。",
     "mcpFailedToSave": "未能儲存 MCP 設定",
+    "knowledgeSectionTitle": "知識庫",
+    "knowledgeSectionDescription": "呢個庫嘅 reflect 會一齊搜尋嘅知識庫，同埋點樣搜尋佢哋。",
+    "knowledgeFailedToSave": "儲存知識庫設定失敗",
     "auditEnabledLabel": "啟用審計日誌",
     "auditEnabledDescription": "記錄呢個記憶庫嘅 retain、recall 同 reflect 操作。淨係就呢個記憶庫覆寫伺服器預設值。",
     "auditServerDefault": "伺服器預設值（{state}）",
     "defaultTimezoneLabel": "預設時區",
-    "defaultTimezoneDescription": "冇 UTC 偏移嘅 retain 時間戳，或者內容入面嘅時間，會用呢個時區解讀。IANA 名稱，例如 Europe/Rome。",
+    "defaultTimezoneDescription": "冇 UTC 偏移嘅 retain 時間戳，或者內容入面嘅時間，會用呢個時區解讀；LLM 讀記憶嘅時間都係用呢個時區。IANA 名稱，例如 Europe/Rome。",
     "docStorageEnabledLabel": "儲存文件原文",
     "docStorageEnabledDescription": "保留原始文字（文件原文同分塊）。停用就只會保留衍生事實。只會覆蓋當前記憶庫嘅伺服器預設值。",
     "docStorageServerDefault": "伺服器預設值（{state}）",
@@ -491,6 +494,9 @@
     "securityPrivacyFailedToSave": "儲存安全性同私隱設定失敗",
     "restrictToolsLabel": "限制工具",
     "restrictToolsDescription": "關閉時，所有工具均可用。開啟時，此記憶庫只能呼叫所選工具。",
+    "mcpServerInstructionsLabel": "MCP 伺服器指示",
+    "mcpServerInstructionsDescription": "當 AI 工具連接到呢個庫嘅 MCP URL 時傳送畀佢哋，等佢哋知道點樣用呢個庫：例如先讀邊份文件，或者用咩標籤儲存新事實。最多 4,000 個字元。",
+    "mcpServerInstructionsPlaceholder": "請先睇文件「house-rules」。儲存新事實時用標籤「inbox」。",
     "modelsTitle": "模型",
     "modelsDescription": "特定提供商的模型設定",
     "geminiFailedToSave": "未能儲存 Gemini 設定",
@@ -659,6 +665,7 @@
     "promptBlock": {
       "instructions": "說明",
       "field": {
+        "default_timezone": "時區",
         "entities_allow_free_form": "自由形式實體",
         "entity_labels": "實體標籤",
         "llm_output_language": "語言規則",
@@ -693,8 +700,17 @@
         "retain_optional_fact_dimensions": "會畀模型將「幾時」、「喺邊」、「邊個」同「點解」留空，而唔係寫「N/A」。"
       }
     },
-    "linkedKnowledgeBanksLabel": "文件庫",
-    "linkedKnowledgeBanksDescription": "喺呢個庫反思嗰陣,都會搜尋連結咗嘅文件庫,文件優先過同佢有衝突嘅記憶。召回同心智模型唔會讀呢啲文件。"
+    "linkedKnowledgeBanksLabel": "已連結嘅庫",
+    "linkedKnowledgeBanksDescription": "喺呢個庫反思嗰陣,都會搜尋連結咗嘅文件庫,文件優先過同佢有衝突嘅記憶。召回同心智模型唔會讀呢啲文件。",
+    "kbSearchMediaTypesLabel": "reflect 讀取嘅文件類型",
+    "kbSearchMediaTypesDescription": "reflect 搜尋可以返回嘅連結文件類型。全部剔選即係冇限制。",
+    "kbSearchApplyTagsLabel": "按 reflect 嘅標籤篩選",
+    "kbSearchApplyTagsDescription": "有標籤嘅 reflect 只會讀嗰啲標籤容許嘅連結文件，規則同佢嘅記憶一樣。關閉：標籤只篩選記憶。",
+    "kbMediaType_document": "PDF 同 Office",
+    "kbMediaType_image": "圖片",
+    "kbMediaType_audio": "音訊",
+    "kbMediaType_video": "影片",
+    "kbMediaType_text": "文字"
   },
   "bankOperations": {
     "title": "背景作業",
@@ -762,7 +778,9 @@
       "type": "類型",
       "created": "建立時間",
       "updated": "更新時間",
-      "completed": "完成時間",
+      "started": "開始",
+      "ended": "結束",
+      "duration": "歷時",
       "progress": "進度",
       "lastHeartbeat": "最後心跳"
     },
@@ -779,7 +797,8 @@
     },
     "progressEstimateNote": "總數係整合開始時嘅估算值，執行期間如果有新記憶加入可能會增加，屬正常現象。",
     "viewDocument": "查看文件",
-    "retryAllDone": "已重試 {done}/{total}"
+    "retryAllDone": "已重試 {done}/{total}",
+    "modelCalls": "模型呼叫"
   },
   "dataView": {
     "loadingMemories": "載入中記憶...",
@@ -934,7 +953,6 @@
     "labelEventDate": "事件日期",
     "memoryCompositionTitle": "記憶組成",
     "retainTracesTitle": "保留追蹤",
-    "retainTracesSummary": "{calls, plural, other {# 次呼叫}} · {tokens} 個 token",
     "loadingChunks": "載入片段中...",
     "noChunksFound": "找不到此文件的片段",
     "clickChunksTabToLoad": "選取「片段」分頁以載入片段",
@@ -1164,7 +1182,11 @@
     "nextRefreshPaused": "重新整理失敗後暫停",
     "nextRefreshRetrying": "重試緊，下次嘗試{time}",
     "nextRefreshRunning": "更新緊",
-    "hidePages": "隱藏頁面"
+    "hidePages": "隱藏頁面",
+    "nextRefreshQueued": "排緊隊，{time}開始",
+    "nextRefreshQueuedSoon": "排緊隊，好快開始",
+    "nextRefreshRetryingSoon": "好快重試",
+    "nextRefreshRetryingNow": "而家重試緊"
   },
   "cronPreview": {
     "invalid": "無效嘅 cron 運算式",
@@ -1479,6 +1501,10 @@
     "actionCreatePage": "建立頁面",
     "actionUpdatePageNode": "更新頁面節點",
     "actionDeletePageNode": "刪除頁面節點",
+    "actionCreateKnowledgeBank": "建立知識庫",
+    "actionDeleteKnowledgeBank": "刪除知識庫",
+    "actionIngestKnowledgeText": "匯入知識文字",
+    "actionDeleteKnowledgeDocument": "刪除知識文件",
     "actionFileRetain": "上載檔案",
     "actionUpdateMemory": "更新記憶",
     "actionUpdateDocument": "更新文件",
@@ -1546,6 +1572,8 @@
   "llmRequestsView": {
     "metricCalls": "呼叫",
     "metricTokens": "Token",
+    "metricTime": "時間",
+    "metricFailures": "失敗",
     "tokensInput": "輸入",
     "tokensOutput": "輸出",
     "tokensThoughts": "推理",
@@ -1616,6 +1644,9 @@
     "memoriesSource": "來源記憶 ({count}):",
     "summaryCalls": "次呼叫",
     "summaryTokens": "個權杖",
+    "summaryTime": "呼叫時間",
+    "summaryFailures": "失敗嘅呼叫",
+    "timeNote": "每個呼叫時長嘅總和。呼叫係並行執行，所以可能長過實際經過嘅時間。",
     "periodLabel": "時段",
     "showLabel": "顯示",
     "linesLabel": "線",
@@ -1623,7 +1654,9 @@
     "splitModel": "按模型",
     "splitOperation": "按操作",
     "splitTokenType": "按權杖類型",
-    "runningTotal": "累計"
+    "runningTotal": "累計",
+    "runSummary": "{calls, plural, other {# 次呼叫}} · {tokens} 個 token · {duration}",
+    "backgroundOperation": "背景操作"
   },
   "observationHistory": {
     "unchanged": "未更改",
@@ -2219,7 +2252,8 @@
       },
       "stats": {
         "fetch": "未能載入統計資料",
-        "memoriesTimeseries": "未能載入記憶時間序列"
+        "memoriesTimeseries": "未能載入記憶時間序列",
+        "summary": "攞唔到統計摘要"
       },
       "version": {
         "fetch": "未能載入版本"
@@ -2353,6 +2387,7 @@
     "fallbackDocUnreadable": "讀唔到已儲存嘅文件",
     "fallbackOpsFailed": "增量操作呼叫失敗",
     "fallbackOpsAllSkipped": "所有增量操作都被拒絕",
+    "fallbackGroundingGone": "頁面引用嘅所有事實都已經冇咗",
     "outcomeWritten": "寫入新內容",
     "outcomePreserved": "冇新事實，保留內容",
     "outcomeFailed": "結果係空，重新整理失敗",
@@ -2378,7 +2413,11 @@
     "paused": "已暫停",
     "pausedTitle": "上次重新整理失敗，呢個模型唔會再自動更新——手動重新整理就會恢復",
     "retrying": "重試緊",
-    "retryingTitle": "上次嘗試失敗咗，下一次已經排緊隊——今次再失敗先會停止自動更新"
+    "retryingTitle": "上次嘗試失敗咗，下一次已經排緊隊——今次再失敗先會停止自動更新",
+    "queued": "排緊隊",
+    "queuedTitle": "更新排緊隊，會喺「下次更新」顯示嘅時間行——冇嘢失敗過",
+    "refreshing": "更新緊",
+    "refreshingTitle": "而家更新緊"
   },
   "documentHistory": {
     "explainer": "每次變更對呢份文件嘅事實同觀察做咗乜。觀察會重建而唔會保留版本：變更刪除咗嘅觀察，呢度嘅 ID 就係唯一痕跡。歷史由銀行嘅操作重建，所以同步保留同埋關咗自動整合時嘅變更唔會列出。展開一行睇 ID；將滑鼠停喺 ID 上面就可以喺其他行搵到佢。",
@@ -2524,6 +2563,7 @@
       "size": "大小",
       "contentType": "內容類型",
       "filename": "檔案名稱",
+      "documentId": "文件 ID",
       "created": "建立時間",
       "updated": "更新時間",
       "failedTitle": "匯入唔到呢份文件",
@@ -2561,8 +2601,9 @@
       "options": "選項",
       "tags": "標籤",
       "tagsMatch": "標籤配對",
-      "tagsAny": "任何一個",
-      "tagsAll": "全部",
+      "tagGroups": "標籤組 (JSON)",
+      "tagGroupsHelp": "布林標籤篩選，全部用 AND 合埋，同記憶 recall 一樣。葉節點可以設 \"resolve\": \"fuzzy\"。",
+      "tagGroupsInvalid": "標籤組一定要係有效嘅 JSON。",
       "noResults": "冇段落符合呢個搜尋。",
       "idle": "用文字、圖片、影片片段或者佢哋嘅任何組合搜尋呢個庫。",
       "openPassage": "喺文件入面打開",
@@ -2580,7 +2621,6 @@
       "missing": "已經唔存在"
     },
     "selector": {
-      "select": "揀一個文件庫...",
       "search": "搵文件庫...",
       "empty": "暫時未有文件庫。",
       "noSearchResults": "冇文件庫啱你嘅搜尋。",
@@ -2629,7 +2669,7 @@
       "tagsHelp": "用逗號分隔。搜尋可以按標籤篩選。",
       "filenameLabel": "檔案名稱",
       "filenamePlaceholder": "預設:文件 ID.md",
-      "uploadHint": "PDF 頁面同圖片會當影像嵌入,音訊同影片每段短片嵌入。伺服器收唔到嘅檔案會喺度顯示原因。",
+      "uploadHint": "支援 PDF、圖片、音訊、影片、文字同 Markdown、Word、PowerPoint、Excel、HTML 同 EPUB。PDF 頁面同圖片會當影像嵌入,音訊同影片每段短片嵌入。伺服器收唔到嘅檔案會喺度顯示原因。",
       "allTagsLabel": "所有檔案嘅標籤",
       "applyToAll": "全部套用",
       "editFile": "編輯呢個檔案嘅標籤同 ID",
@@ -2710,7 +2750,7 @@
         },
         "media_overlap_seconds": {
           "label": "重疊（秒）",
-          "description": "每個段落同下一段共用幾多秒，等切開嗰度唔會漏嘢；一定要短過兩個長度。"
+          "description": "每個段落同下一段共用幾多秒，等切開嗰度唔會漏嘢；最多係兩個長度嘅一半。"
         },
         "max_media_seconds": {
           "label": "最長檔案（秒）",
@@ -2726,6 +2766,8 @@
       "arm_extra_vectors_help": "PDF 頁嘅條帶、文字同文字單元，用同樣方法搵。",
       "arm_keyword": "關鍵詞",
       "arm_keyword_help": "查詢入面較罕見字詞嘅全文配對（所有文件同語言）。",
+      "arm_document": "成份文件",
+      "arm_document_help": "上面搜尋排得最高嘅 3 份文件嘅每段文字，同查詢講法唔同嘅部分都會評分。",
       "armScore": "喺呢個搜尋嘅分數",
       "meaningTitle": "意思分數",
       "meaningHelp": "{count} 個候選逐個用所有向量評分，再同文件最好段落平均。",
@@ -2739,7 +2781,6 @@
       "rankingHelp": "意思同關鍵詞縮放到 0-1 再混合，關鍵詞佔 {weight}%。用到嘅字詞同罕見度：",
       "noKeywords": "呢個查詢冇關鍵詞搜尋。",
       "idfHelp": "呢個詞喺呢個庫有幾罕見（IDF）：越罕見越重要。",
-      "referencePage": "參考文獻列表，排低",
       "depthTitle": "深度截斷（預算 {budget}）",
       "depthHelp": "為 token 預算保留 {total} 個入面頭 {depth} 個。",
       "budgetTitle": "填滿 max_tokens",
@@ -2786,6 +2827,79 @@
     "observations": "觀察",
     "filesMode": "檔案",
     "constellationMode": "星圖",
-    "sourcesLegend": "來源"
+    "sourcesLegend": "來源",
+    "refresh": "重新整理"
+  },
+  "wrapped": {
+    "brand": "Hindsight Wrapped",
+    "bannerTitle": "用記憶回顧你的 {period}",
+    "dialogLabel": "Hindsight Wrapped",
+    "close": "關閉",
+    "previous": "上一頁",
+    "next": "下一頁",
+    "loading": "倒帶緊 {period}…",
+    "error": "載入唔到呢個時間範圍。",
+    "emptyTitle": "{period} 冇記憶",
+    "emptyBody": "等你嘅記憶庫有記憶再嚟睇吓。",
+    "introKicker": "Hindsight Wrapped",
+    "introBody": "呢啲係你嘅記憶庫記住嘅嘢。",
+    "memoriesLead": "你嘅記憶庫建立咗",
+    "memoriesTitle": "則記憶",
+    "memoriesBody": "來自 {documents} 份文件的 {facts} 則事實與 {observations} 則觀察。",
+    "memoriesBodyNoDocuments": "{facts} 則事實與 {observations} 則觀察。",
+    "rhythmTitle": "你的節奏",
+    "activeDays": "活躍天數",
+    "longestStreak": "天連續",
+    "busiestDay": "最忙嗰日：{day}，共 {count, number} 則記憶。",
+    "namesTitle": "你成日諗起嘅名",
+    "personaLead": "記憶湧嚟嘅時候，你係",
+    "persona": {
+      "nightOwl": {
+        "title": "夜貓子",
+        "body": "大多數記憶出現在 {hour}:00 左右。好點子總在夜裡來。"
+      },
+      "earlyBird": {
+        "title": "早起鳥",
+        "body": "大多數記憶出現在 {hour}:00 左右，在世界醒來之前。"
+      },
+      "nineToFive": {
+        "title": "上午專注型",
+        "body": "大多數記憶出現在 {hour}:00 左右。午餐前專心工作。"
+      },
+      "afternoon": {
+        "title": "午後建造者",
+        "body": "大多數記憶出現在 {hour}:00 左右。午餐後進入狀態。"
+      },
+      "evening": {
+        "title": "傍晚思考者",
+        "body": "大多數記憶出現在 {hour}:00 左右，在一天放慢的時候。"
+      }
+    },
+    "agentLead": "你最常用的程式助手",
+    "agentBody": "一齊建立咗 {count} 則記憶。",
+    "beliefLead": "你嘅記憶最肯定嘅嘢",
+    "beliefBody": "有 {count} 則事實支持。",
+    "firstLead": "一切嘅開始",
+    "documents": "文件",
+    "agentShort": "最常用助手",
+    "shareTitle": "你嘅卡，可以出 post 喇",
+    "download": "下載",
+    "postOnX": "發佈去 X",
+    "postOnLinkedIn": "發佈去 LinkedIn",
+    "shareMore": "更多…",
+    "postHintCopied": "張卡已經複製咗。喺個帖度撳 {keys} 加入。",
+    "postHintCopiedTouch": "張卡已經複製咗。喺個帖度長按，再揀貼上。",
+    "postHintDownloaded": "張卡已經下載咗，夾落你個帖度。",
+    "postHintBlocked": "瀏覽器擋咗個新分頁。請容許呢個頁面嘅彈出視窗，再試多次。",
+    "postText": "我喺 Hindsight 嘅 {year} 年：{count, number} 則記憶",
+    "pill": "Wrapped {year}",
+    "cardTagline": "我嘅記憶年度回顧",
+    "observations": "觀察",
+    "peakAt": "高峰 {hour}:00",
+    "busiestOn": "則記憶（{date}）",
+    "introBanks": "嚟自 {count} 個記憶庫",
+    "banksLead": "你嘅記憶存放喺",
+    "banksTitle": "個記憶庫",
+    "memoriesCount": "{count} 則記憶"
   }
 }
